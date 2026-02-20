@@ -11,7 +11,11 @@
     "start": "node dist/cli.js start",
     "dev": "tsc --watch"
   },
-  "keywords": ["telegram", "gramjs", "daemon"],
+  "keywords": [
+    "telegram",
+    "gramjs",
+    "daemon"
+  ],
   "author": "",
   "license": "ISC",
   "packageManager": "pnpm@10.28.2",
@@ -25,6 +29,7 @@
   "devDependencies": {
     "@types/node": "^25.3.0",
     "@types/ws": "^8.18.1",
+    "esbuild": "^0.27.3",
     "typescript": "^5.9.3"
   }
 }

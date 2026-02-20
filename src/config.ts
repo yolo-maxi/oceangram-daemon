@@ -27,11 +27,18 @@ export function getConfigDir(): string {
 }
 
 export function loadConfig(): DaemonConfig {
-  try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
-    }
-  } catch { /* ignore */ }
+  // Try daemon config first, then fall back to extension config (~/.oceangram/)
+  const candidates = [
+    CONFIG_FILE,
+    path.join(process.env.HOME || '/root', '.oceangram', 'config.json'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return JSON.parse(fs.readFileSync(candidate, 'utf-8'));
+      }
+    } catch { /* ignore */ }
+  }
   return {};
 }
 
