@@ -1,0 +1,507 @@
+import { TelegramClient, Api } from 'telegram';
+import { StringSession } from 'telegram/sessions';
+import { NewMessage, NewMessageEvent } from 'telegram/events';
+import { EditedMessage, EditedMessageEvent } from 'telegram/events/EditedMessage';
+import { DeletedMessage, DeletedMessageEvent } from 'telegram/events/DeletedMessage';
+import bigInt from 'big-integer';
+import { getApiId, getApiHash, loadConfig, saveConfig } from './config';
+
+export interface DialogInfo {
+  id: string;
+  chatId: string;
+  topicId?: number;
+  name: string;
+  lastMessage: string;
+  lastMessageTime: number;
+  unreadCount: number;
+  isForum: boolean;
+  groupName?: string;
+  topicName?: string;
+}
+
+export interface MessageInfo {
+  id: number;
+  senderId: string;
+  senderName: string;
+  text: string;
+  timestamp: number;
+  isOutgoing: boolean;
+  mediaType?: 'photo' | 'video' | 'voice' | 'file' | 'sticker' | 'gif';
+  fileName?: string;
+  fileSize?: number;
+  replyToId?: number;
+  forwardFrom?: string;
+  isEdited?: boolean;
+  reactions?: { emoji: string; count: number }[];
+}
+
+export type TelegramEvent =
+  | { type: 'newMessage'; dialogId: string; message: MessageInfo }
+  | { type: 'editedMessage'; dialogId: string; message: MessageInfo }
+  | { type: 'deletedMessage'; dialogId: string; messageIds: number[] }
+  | { type: 'typing'; dialogId: string; userId: string }
+  | { type: 'userStatus'; userId: string; online: boolean; lastSeen?: number }
+  | { type: 'readHistory'; dialogId: string; maxId: number };
+
+export type EventListener = (event: TelegramEvent) => void;
+
+export class TelegramService {
+  private client: TelegramClient | null = null;
+  private connected = false;
+  private eventListeners: Set<EventListener> = new Set();
+  private forumTopicsCache: Map<string, Api.ForumTopic[]> = new Map();
+
+  isConnected(): boolean { return this.connected; }
+  getClient(): TelegramClient | null { return this.client; }
+
+  onEvent(listener: EventListener): () => void {
+    this.eventListeners.add(listener);
+    return () => { this.eventListeners.delete(listener); };
+  }
+
+  private emit(event: TelegramEvent): void {
+    for (const listener of this.eventListeners) {
+      try { listener(event); } catch (e) { console.error('Event listener error:', e); }
+    }
+  }
+
+  async connect(sessionString?: string): Promise<void> {
+    if (this.connected) return;
+
+    const apiId = getApiId();
+    const apiHash = getApiHash();
+    const session = new StringSession(sessionString || loadConfig().session || '');
+
+    this.client = new TelegramClient(session, apiId, apiHash, {
+      connectionRetries: 5,
+    });
+
+    await this.client.connect();
+
+    if (!await this.client.isUserAuthorized()) {
+      throw new Error('NOT_AUTHORIZED');
+    }
+
+    this.connected = true;
+    this.setupEventHandlers();
+  }
+
+  async startLogin(phone: string): Promise<{ phoneCodeHash: string }> {
+    const apiId = getApiId();
+    const apiHash = getApiHash();
+
+    this.client = new TelegramClient(new StringSession(''), apiId, apiHash, {
+      connectionRetries: 5,
+    });
+    await this.client.connect();
+
+    const result = await this.client.invoke(
+      new Api.auth.SendCode({
+        phoneNumber: phone,
+        apiId,
+        apiHash,
+        settings: new Api.CodeSettings({}),
+      })
+    );
+
+    return { phoneCodeHash: (result as any).phoneCodeHash };
+  }
+
+  async completeLogin(phone: string, code: string, phoneCodeHash: string): Promise<string> {
+    if (!this.client) throw new Error('Call startLogin first');
+
+    try {
+      await this.client.invoke(
+        new Api.auth.SignIn({
+          phoneNumber: phone,
+          phoneCodeHash,
+          phoneCode: code,
+        })
+      );
+    } catch (err: unknown) {
+      if ((err as any)?.errorMessage === 'SESSION_PASSWORD_NEEDED') {
+        throw new Error('2FA_REQUIRED');
+      }
+      throw err;
+    }
+
+    const sessionStr = this.client.session.save() as unknown as string;
+    const config = loadConfig();
+    config.session = sessionStr;
+    saveConfig(config);
+
+    this.connected = true;
+    this.setupEventHandlers();
+    return sessionStr;
+  }
+
+  async complete2FA(password: string): Promise<string> {
+    if (!this.client) throw new Error('Call startLogin first');
+
+    const passwordInfo = await this.client.invoke(new Api.account.GetPassword());
+    const passwordCheck = await (this.client as any)._computePasswordSRPCheck(passwordInfo, password);
+    await this.client.invoke(new Api.auth.CheckPassword({ password: passwordCheck }));
+
+    const sessionStr = this.client.session.save() as unknown as string;
+    const config = loadConfig();
+    config.session = sessionStr;
+    saveConfig(config);
+
+    this.connected = true;
+    this.setupEventHandlers();
+    return sessionStr;
+  }
+
+  private setupEventHandlers(): void {
+    if (!this.client) return;
+
+    this.client.addEventHandler((event: NewMessageEvent) => {
+      const msg = event.message;
+      if (!msg) return;
+      const chatId = msg.chatId?.toString() || (msg as any).peerId?.toString() || '';
+      const replyTo = msg.replyTo as any;
+      const topicId = replyTo?.forumTopic
+        ? (replyTo.replyToTopId || replyTo.replyToMsgId)
+        : undefined;
+      const dialogId = topicId ? `${chatId}:${topicId}` : chatId;
+
+      this.emit({
+        type: 'newMessage',
+        dialogId,
+        message: this.rawMessageToInfo(msg),
+      });
+    }, new NewMessage({}));
+
+    this.client.addEventHandler((event: EditedMessageEvent) => {
+      const msg = event.message;
+      if (!msg) return;
+      const chatId = msg.chatId?.toString() || (msg as any).peerId?.toString() || '';
+      this.emit({
+        type: 'editedMessage',
+        dialogId: chatId,
+        message: this.rawMessageToInfo(msg),
+      });
+    }, new EditedMessage({}));
+
+    this.client.addEventHandler((event: DeletedMessageEvent) => {
+      const ids = event.deletedIds || [];
+      const chatId = (event as any).chatId?.toString() || '';
+      this.emit({
+        type: 'deletedMessage',
+        dialogId: chatId,
+        messageIds: ids,
+      });
+    }, new DeletedMessage({}));
+  }
+
+  private rawMessageToInfo(msg: Api.Message): MessageInfo {
+    const info: MessageInfo = {
+      id: msg.id,
+      senderId: msg.senderId?.toString() || '',
+      senderName: '',
+      text: msg.message || '',
+      timestamp: msg.date || 0,
+      isOutgoing: msg.out || false,
+    };
+
+    if (msg.editDate) info.isEdited = true;
+
+    if (msg.media) {
+      const media = msg.media as any;
+      const className = media.className || '';
+      if (className === 'MessageMediaPhoto') info.mediaType = 'photo';
+      else if (className === 'MessageMediaDocument') {
+        const doc = media.document;
+        if (doc) {
+          const attrs = doc.attributes || [];
+          if (attrs.some((a: any) => a.className === 'DocumentAttributeVideo')) info.mediaType = 'video';
+          else if (attrs.some((a: any) => a.className === 'DocumentAttributeAudio')) info.mediaType = 'voice';
+          else if (attrs.some((a: any) => a.className === 'DocumentAttributeSticker')) info.mediaType = 'sticker';
+          else info.mediaType = 'file';
+          const fnAttr = attrs.find((a: any) => a.className === 'DocumentAttributeFilename');
+          if (fnAttr) info.fileName = fnAttr.fileName;
+          if (typeof doc.size === 'number') info.fileSize = doc.size;
+        }
+      }
+    }
+
+    if (msg.reactions) {
+      const results = (msg.reactions as any).results;
+      if (results) {
+        info.reactions = results
+          .filter((r: any) => r.reaction && r.count)
+          .map((r: any) => ({
+            emoji: r.reaction?.emoticon || '❓',
+            count: r.count || 0,
+          }));
+      }
+    }
+
+    if (msg.replyTo?.replyToMsgId) info.replyToId = msg.replyTo.replyToMsgId;
+    if (msg.fwdFrom?.fromName) info.forwardFrom = msg.fwdFrom.fromName;
+
+    return info;
+  }
+
+  // --- API Methods ---
+
+  async getMe(): Promise<Api.User> {
+    if (!this.client) throw new Error('Not connected');
+    return await this.client.getMe() as Api.User;
+  }
+
+  async getDialogs(limit = 100): Promise<DialogInfo[]> {
+    if (!this.client) throw new Error('Not connected');
+    const dialogs = await this.client.getDialogs({ limit });
+    const results: DialogInfo[] = [];
+
+    for (const d of dialogs) {
+      const chatId = d.id?.toString() || '0';
+      const name = this.getEntityName(d.entity);
+      const isForum = (d.entity as any)?.forum === true;
+
+      if (isForum) {
+        try {
+          const topics = await this.getForumTopics(chatId);
+          for (const topic of topics) {
+            results.push({
+              id: `${chatId}:${topic.id}`,
+              chatId,
+              topicId: topic.id,
+              name: `${name} / ${topic.title || 'General'}`,
+              lastMessage: '',
+              lastMessageTime: topic.date || 0,
+              unreadCount: topic.unreadCount || 0,
+              isForum: true,
+              groupName: name,
+              topicName: topic.title || 'General',
+            });
+          }
+        } catch {
+          results.push({
+            id: chatId, chatId, name,
+            lastMessage: d.message?.message || '',
+            lastMessageTime: d.message?.date || 0,
+            unreadCount: d.unreadCount || 0,
+            isForum: true,
+          });
+        }
+      } else {
+        results.push({
+          id: chatId, chatId, name,
+          lastMessage: d.message?.message || '',
+          lastMessageTime: d.message?.date || 0,
+          unreadCount: d.unreadCount || 0,
+          isForum: false,
+        });
+      }
+    }
+    return results;
+  }
+
+  private async getForumTopics(chatId: string): Promise<Api.ForumTopic[]> {
+    if (!this.client) throw new Error('Not connected');
+    const cached = this.forumTopicsCache.get(chatId);
+    if (cached) return cached;
+
+    const entity = await this.client.getEntity(chatId);
+    const result = await this.client.invoke(
+      new Api.channels.GetForumTopics({
+        channel: entity as any,
+        limit: 100,
+        offsetDate: 0,
+        offsetId: 0,
+        offsetTopic: 0,
+      })
+    );
+    const topics = (result.topics || []).filter(
+      (t): t is Api.ForumTopic => t instanceof Api.ForumTopic
+    );
+    this.forumTopicsCache.set(chatId, topics);
+    return topics;
+  }
+
+  async getMessages(dialogId: string, limit = 20, offsetId?: number): Promise<MessageInfo[]> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId, topicId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const opts: any = { limit };
+    if (topicId) opts.replyTo = topicId;
+    if (offsetId) opts.offsetId = offsetId;
+
+    const msgs = await this.client.getMessages(entity, opts);
+    const results: MessageInfo[] = [];
+
+    for (const msg of msgs) {
+      const info = this.rawMessageToInfo(msg);
+      if (msg.senderId) {
+        try {
+          const sender = await this.client.getEntity(msg.senderId);
+          info.senderName = this.getEntityName(sender);
+        } catch { /* ignore */ }
+      }
+      results.push(info);
+    }
+
+    return results.reverse();
+  }
+
+  async sendMessage(dialogId: string, text: string, replyTo?: number): Promise<MessageInfo> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId, topicId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const opts: any = { message: text };
+    if (topicId) opts.replyTo = topicId;
+    if (replyTo) opts.replyTo = replyTo;
+
+    const msg = await this.client.sendMessage(entity, opts);
+    return this.rawMessageToInfo(msg);
+  }
+
+  async editMessage(dialogId: string, messageId: number, text: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.editMessage(entity, { message: messageId, text });
+  }
+
+  async deleteMessage(dialogId: string, messageId: number): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.deleteMessages(entity, [messageId], { revoke: true });
+  }
+
+  async markAsRead(dialogId: string, messageId: number): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.markAsRead(entity, messageId);
+  }
+
+  async sendReaction(dialogId: string, messageId: number, emoji: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.invoke(
+      new Api.messages.SendReaction({
+        peer: entity,
+        msgId: messageId,
+        reaction: [new Api.ReactionEmoji({ emoticon: emoji })],
+      })
+    );
+  }
+
+  async searchMessages(dialogId: string, query: string, limit = 20): Promise<MessageInfo[]> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId, topicId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const opts: any = { limit, search: query };
+    if (topicId) opts.replyTo = topicId;
+
+    const msgs = await this.client.getMessages(entity, opts);
+    const results: MessageInfo[] = [];
+    for (const msg of msgs) {
+      const info = this.rawMessageToInfo(msg);
+      if (msg.senderId) {
+        try {
+          const sender = await this.client.getEntity(msg.senderId);
+          info.senderName = this.getEntityName(sender);
+        } catch { /* ignore */ }
+      }
+      results.push(info);
+    }
+    return results;
+  }
+
+  async downloadMedia(messageId: number, dialogId: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const msgs = await this.client.getMessages(entity, { ids: [messageId] });
+    const msg = msgs?.[0];
+    if (!msg?.media) return null;
+
+    const buffer = await this.client.downloadMedia(msg, {});
+    if (!buffer || !Buffer.isBuffer(buffer)) return null;
+
+    const doc = (msg.media as any)?.document;
+    const mimeType = doc?.mimeType || 'application/octet-stream';
+    return { buffer, mimeType };
+  }
+
+  async sendTyping(dialogId: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId, topicId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.invoke(
+      new Api.messages.SetTyping({
+        peer: entity,
+        topMsgId: topicId,
+        action: new Api.SendMessageTypingAction(),
+      })
+    );
+  }
+
+  async getDialogInfo(dialogId: string): Promise<Record<string, unknown>> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    let about: string | undefined;
+    try {
+      const full = await this.client.invoke(
+        new Api.messages.GetFullChat({ chatId: bigInt(chatId) })
+      );
+      about = (full as any)?.fullChat?.about;
+    } catch { /* ignore */ }
+
+    return {
+      id: chatId,
+      name: this.getEntityName(entity),
+      about,
+    };
+  }
+
+  async getUserProfile(userId: string): Promise<Record<string, unknown>> {
+    if (!this.client) throw new Error('Not connected');
+    const entity = await this.client.getEntity(userId) as any;
+    return {
+      id: userId,
+      name: this.getEntityName(entity),
+      username: entity.username,
+      phone: entity.phone,
+    };
+  }
+
+  async getProfilePhoto(userId: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
+    if (!this.client) throw new Error('Not connected');
+    const entity = await this.client.getEntity(userId);
+    const buffer = await this.client.downloadProfilePhoto(entity);
+    if (!buffer || !Buffer.isBuffer(buffer)) return null;
+    return { buffer, mimeType: 'image/jpeg' };
+  }
+
+  async disconnect(): Promise<void> {
+    if (this.client) {
+      await this.client.disconnect();
+      this.connected = false;
+    }
+  }
+
+  private parseDialogId(id: string): { chatId: string; topicId?: number } {
+    const parts = id.split(':');
+    if (parts.length === 2) return { chatId: parts[0], topicId: parseInt(parts[1], 10) };
+    return { chatId: id };
+  }
+
+  private getEntityName(entity: unknown): string {
+    const e = entity as any;
+    if (!e) return 'Unknown';
+    if (e.title) return e.title;
+    const parts = [e.firstName, e.lastName].filter(Boolean);
+    return parts.join(' ') || e.username || 'Unknown';
+  }
+}
