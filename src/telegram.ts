@@ -56,6 +56,7 @@ export class TelegramService {
   private connected = false;
   private eventListeners: Set<EventListener> = new Set();
   private forumTopicsCache: Map<string, Api.ForumTopic[]> = new Map();
+  private messagesCache: Map<string, { ts: number; data: MessageInfo[] }> = new Map();
 
   isConnected(): boolean { return this.connected; }
   getClient(): TelegramClient | null { return this.client; }
@@ -361,6 +362,13 @@ export class TelegramService {
 
   async getMessages(dialogId: string, limit = 20, offsetId?: number): Promise<MessageInfo[]> {
     if (!this.client) throw new Error('Not connected');
+
+    const cacheKey = `${dialogId}|${limit}|${offsetId || 0}`;
+    const cached = this.messagesCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < 20_000) {
+      return cached.data;
+    }
+
     const { chatId, topicId } = this.parseDialogId(dialogId);
     const entity = await this.client.getEntity(chatId);
 
@@ -371,18 +379,28 @@ export class TelegramService {
     const msgs = await this.client.getMessages(entity, opts);
     const results: MessageInfo[] = [];
 
+    // Resolve sender entities once per unique sender (much faster than per-message lookups)
+    const senderIds = Array.from(new Set(msgs.map((m: any) => m.senderId?.toString()).filter(Boolean))) as string[];
+    const senderNames = new Map<string, string>();
+    await Promise.all(senderIds.map(async (sid) => {
+      try {
+        const sender = await this.client!.getEntity(sid);
+        senderNames.set(sid, this.getEntityName(sender));
+      } catch { /* ignore */ }
+    }));
+
     for (const msg of msgs) {
       const info = this.rawMessageToInfo(msg);
-      if (msg.senderId) {
-        try {
-          const sender = await this.client.getEntity(msg.senderId);
-          info.senderName = this.getEntityName(sender);
-        } catch { /* ignore */ }
+      const sid = msg.senderId?.toString();
+      if (sid && senderNames.has(sid)) {
+        info.senderName = senderNames.get(sid)!;
       }
       results.push(info);
     }
 
-    return results.reverse();
+    const out = results.reverse();
+    this.messagesCache.set(cacheKey, { ts: Date.now(), data: out });
+    return out;
   }
 
   async sendMessage(dialogId: string, text: string, replyTo?: number): Promise<MessageInfo> {
@@ -395,6 +413,7 @@ export class TelegramService {
     if (replyTo) opts.replyTo = replyTo;
 
     const msg = await this.client.sendMessage(entity, opts);
+    this.messagesCache.clear();
     return this.rawMessageToInfo(msg);
   }
 
@@ -403,6 +422,7 @@ export class TelegramService {
     const { chatId } = this.parseDialogId(dialogId);
     const entity = await this.client.getEntity(chatId);
     await this.client.editMessage(entity, { message: messageId, text });
+    this.messagesCache.clear();
   }
 
   async deleteMessage(dialogId: string, messageId: number): Promise<void> {
@@ -410,6 +430,7 @@ export class TelegramService {
     const { chatId } = this.parseDialogId(dialogId);
     const entity = await this.client.getEntity(chatId);
     await this.client.deleteMessages(entity, [messageId], { revoke: true });
+    this.messagesCache.clear();
   }
 
   async markAsRead(dialogId: string, messageId: number): Promise<void> {
@@ -442,13 +463,21 @@ export class TelegramService {
 
     const msgs = await this.client.getMessages(entity, opts);
     const results: MessageInfo[] = [];
+
+    const senderIds = Array.from(new Set(msgs.map((m: any) => m.senderId?.toString()).filter(Boolean))) as string[];
+    const senderNames = new Map<string, string>();
+    await Promise.all(senderIds.map(async (sid) => {
+      try {
+        const sender = await this.client!.getEntity(sid);
+        senderNames.set(sid, this.getEntityName(sender));
+      } catch { /* ignore */ }
+    }));
+
     for (const msg of msgs) {
       const info = this.rawMessageToInfo(msg);
-      if (msg.senderId) {
-        try {
-          const sender = await this.client.getEntity(msg.senderId);
-          info.senderName = this.getEntityName(sender);
-        } catch { /* ignore */ }
+      const sid = msg.senderId?.toString();
+      if (sid && senderNames.has(sid)) {
+        info.senderName = senderNames.get(sid)!;
       }
       results.push(info);
     }
