@@ -1,5 +1,6 @@
 import Fastify, { FastifyRequest, FastifyReply } from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
+import fastifyCors from '@fastify/cors';
 import { TelegramService, TelegramEvent } from './telegram';
 import { getPort, getAuthToken, writePid, removePid, loadConfig } from './config';
 import { getLoginHtml } from './login-page';
@@ -8,6 +9,12 @@ export async function createServer(telegram: TelegramService) {
   const app = Fastify({ logger: true });
   const port = getPort();
   const authToken = getAuthToken();
+
+  // Enable CORS for browser access
+  await app.register(fastifyCors, {
+    origin: true, // Allow all origins for POC
+    credentials: true,
+  });
 
   await app.register(fastifyWebsocket);
 

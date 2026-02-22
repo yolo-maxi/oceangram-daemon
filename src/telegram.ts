@@ -27,6 +27,10 @@ export interface MessageInfo {
   timestamp: number;
   isOutgoing: boolean;
   mediaType?: 'photo' | 'video' | 'voice' | 'file' | 'sticker' | 'gif';
+  mediaWidth?: number;
+  mediaHeight?: number;
+  mediaDuration?: number;
+  mediaMimeType?: string;
   fileName?: string;
   fileSize?: number;
   replyToId?: number;
@@ -209,15 +213,35 @@ export class TelegramService {
     if (msg.media) {
       const media = msg.media as any;
       const className = media.className || '';
-      if (className === 'MessageMediaPhoto') info.mediaType = 'photo';
-      else if (className === 'MessageMediaDocument') {
+      if (className === 'MessageMediaPhoto') {
+        info.mediaType = 'photo';
+        // Extract photo dimensions from largest size
+        const photo = media.photo;
+        if (photo?.sizes) {
+          const sizes = photo.sizes as any[];
+          const largest = sizes[sizes.length - 1];
+          if (largest) {
+            if (largest.w) info.mediaWidth = largest.w;
+            if (largest.h) info.mediaHeight = largest.h;
+          }
+        }
+      } else if (className === 'MessageMediaDocument') {
         const doc = media.document;
         if (doc) {
           const attrs = doc.attributes || [];
-          if (attrs.some((a: any) => a.className === 'DocumentAttributeVideo')) info.mediaType = 'video';
-          else if (attrs.some((a: any) => a.className === 'DocumentAttributeAudio')) info.mediaType = 'voice';
-          else if (attrs.some((a: any) => a.className === 'DocumentAttributeSticker')) info.mediaType = 'sticker';
+          const videoAttr = attrs.find((a: any) => a.className === 'DocumentAttributeVideo');
+          const audioAttr = attrs.find((a: any) => a.className === 'DocumentAttributeAudio');
+          if (videoAttr) {
+            info.mediaType = 'video';
+            if (videoAttr.w) info.mediaWidth = videoAttr.w;
+            if (videoAttr.h) info.mediaHeight = videoAttr.h;
+            if (videoAttr.duration) info.mediaDuration = videoAttr.duration;
+          } else if (audioAttr) {
+            info.mediaType = 'voice';
+            if (audioAttr.duration) info.mediaDuration = audioAttr.duration;
+          } else if (attrs.some((a: any) => a.className === 'DocumentAttributeSticker')) info.mediaType = 'sticker';
           else info.mediaType = 'file';
+          if (doc.mimeType) info.mediaMimeType = doc.mimeType;
           const fnAttr = attrs.find((a: any) => a.className === 'DocumentAttributeFilename');
           if (fnAttr) info.fileName = fnAttr.fileName;
           if (typeof doc.size === 'number') info.fileSize = doc.size;
