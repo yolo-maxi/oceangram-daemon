@@ -6,7 +6,7 @@ import { getPort, getAuthToken, writePid, removePid, loadConfig } from './config
 import { getLoginHtml } from './login-page';
 
 export async function createServer(telegram: TelegramService) {
-  const app = Fastify({ logger: true });
+  const app = Fastify({ logger: true, bodyLimit: 52_428_800 }); // 50MB for file uploads
   const port = getPort();
   const authToken = getAuthToken();
 
@@ -176,6 +176,30 @@ export async function createServer(telegram: TelegramService) {
       if (!dialogId || !text) throw { statusCode: 400, message: 'dialogId, text required' };
       await telegram.editMessage(dialogId, parseInt(request.params.messageId, 10), text);
       return { ok: true };
+    }
+  );
+
+  // --- File Upload ---
+  app.post<{ Params: { dialogId: string }; Body: { data: string; fileName: string; mimeType?: string; caption?: string } }>(
+    '/dialogs/:dialogId/upload',
+    async (request) => {
+      const { dialogId } = request.params;
+      const { data, fileName, mimeType, caption } = request.body;
+      if (!data || !fileName) throw { statusCode: 400, message: 'data (base64) and fileName required' };
+      const buffer = Buffer.from(data, 'base64');
+      return telegram.sendFile(dialogId, buffer, fileName, mimeType, caption);
+    }
+  );
+
+  // --- Voice Upload ---
+  app.post<{ Params: { dialogId: string }; Body: { data: string; duration: number; waveform?: number[] } }>(
+    '/dialogs/:dialogId/voice',
+    async (request) => {
+      const { dialogId } = request.params;
+      const { data, duration, waveform } = request.body;
+      if (!data) throw { statusCode: 400, message: 'data (base64) required' };
+      const buffer = Buffer.from(data, 'base64');
+      return telegram.sendVoice(dialogId, buffer, duration || 0, waveform);
     }
   );
 

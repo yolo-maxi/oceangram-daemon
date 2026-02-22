@@ -3,6 +3,7 @@ import { StringSession } from 'telegram/sessions';
 import { NewMessage, NewMessageEvent } from 'telegram/events';
 import { EditedMessage, EditedMessageEvent } from 'telegram/events/EditedMessage';
 import { DeletedMessage, DeletedMessageEvent } from 'telegram/events/DeletedMessage';
+import { CustomFile } from 'telegram/client/uploads';
 import bigInt from 'big-integer';
 import { getApiId, getApiHash, loadConfig, saveConfig } from './config';
 
@@ -504,6 +505,59 @@ export class TelegramService {
       mimeType = 'image/jpeg'; // Telegram photos are always JPEG
     }
     return { buffer, mimeType };
+  }
+
+  async sendFile(dialogId: string, buffer: Buffer, fileName: string, mimeType?: string, caption?: string): Promise<MessageInfo> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId, topicId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const file = new CustomFile(fileName, buffer.length, '', buffer);
+    const msg = await this.client.sendFile(entity, {
+      file,
+      caption: caption || '',
+      forceDocument: !(mimeType && mimeType.startsWith('image/')),
+      replyTo: topicId,
+    });
+    this.messagesCache.clear();
+    return this.rawMessageToInfo(msg);
+  }
+
+  async sendVoice(dialogId: string, buffer: Buffer, duration: number, waveform?: number[]): Promise<MessageInfo> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId, topicId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    // Pack waveform into 5-bit format (Telegram's format)
+    let waveformBuffer: Buffer | undefined;
+    if (waveform && waveform.length > 0) {
+      const byteLen = Math.ceil(waveform.length * 5 / 8);
+      waveformBuffer = Buffer.alloc(byteLen);
+      for (let i = 0; i < waveform.length; i++) {
+        const val = Math.min(31, Math.max(0, Math.round(waveform[i])));
+        const byteIdx = Math.floor(i * 5 / 8);
+        const bitIdx = (i * 5) % 8;
+        waveformBuffer[byteIdx] |= (val << bitIdx) & 0xff;
+        if (bitIdx > 3 && byteIdx + 1 < byteLen) {
+          waveformBuffer[byteIdx + 1] |= (val >> (8 - bitIdx)) & 0xff;
+        }
+      }
+    }
+
+    const msg = await this.client.sendFile(entity, {
+      file: buffer,
+      voiceNote: true,
+      attributes: [
+        new Api.DocumentAttributeAudio({
+          voice: true,
+          duration: Math.round(duration),
+          waveform: waveformBuffer,
+        }),
+      ],
+      replyTo: topicId,
+    });
+    this.messagesCache.clear();
+    return this.rawMessageToInfo(msg);
   }
 
   async sendTyping(dialogId: string): Promise<void> {
