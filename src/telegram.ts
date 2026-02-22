@@ -17,6 +17,8 @@ export interface DialogInfo {
   isForum: boolean;
   groupName?: string;
   topicName?: string;
+  hasPhoto?: boolean;
+  type?: 'user' | 'group' | 'supergroup' | 'channel';
 }
 
 export interface MessageInfo {
@@ -284,6 +286,12 @@ export class TelegramService {
       const name = this.getEntityName(d.entity);
       const isForum = (d.entity as any)?.forum === true;
 
+      const entity = d.entity as any;
+      const hasPhoto = !!(entity?.photo);
+      const type = entity?.className === 'User' ? 'user' as const
+        : entity?.className === 'Channel' ? (entity.megagroup ? 'supergroup' as const : 'channel' as const)
+        : 'group' as const;
+
       if (isForum) {
         try {
           const topics = await this.getForumTopics(chatId);
@@ -299,6 +307,8 @@ export class TelegramService {
               isForum: true,
               groupName: name,
               topicName: topic.title || 'General',
+              hasPhoto,
+              type,
             });
           }
         } catch {
@@ -308,6 +318,8 @@ export class TelegramService {
             lastMessageTime: d.message?.date || 0,
             unreadCount: d.unreadCount || 0,
             isForum: true,
+            hasPhoto,
+            type,
           });
         }
       } else {
@@ -317,6 +329,8 @@ export class TelegramService {
           lastMessageTime: d.message?.date || 0,
           unreadCount: d.unreadCount || 0,
           isForum: false,
+          hasPhoto,
+          type,
         });
       }
     }
