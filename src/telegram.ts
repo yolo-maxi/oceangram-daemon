@@ -452,8 +452,14 @@ export class TelegramService {
     const buffer = await this.client.downloadMedia(msg, {});
     if (!buffer || !Buffer.isBuffer(buffer)) return null;
 
-    const doc = (msg.media as any)?.document;
-    const mimeType = doc?.mimeType || 'application/octet-stream';
+    // Determine MIME type
+    const media = msg.media as any;
+    let mimeType = 'application/octet-stream';
+    if (media?.document?.mimeType) {
+      mimeType = media.document.mimeType;
+    } else if (media?.className === 'MessageMediaPhoto') {
+      mimeType = 'image/jpeg'; // Telegram photos are always JPEG
+    }
     return { buffer, mimeType };
   }
 
