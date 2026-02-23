@@ -611,6 +611,405 @@ export class TelegramService {
     return { buffer, mimeType: 'image/jpeg' };
   }
 
+  // --- Forward Messages ---
+
+  async forwardMessages(fromDialogId: string, toDialogId: string, messageIds: number[]): Promise<MessageInfo[]> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId: fromChatId } = this.parseDialogId(fromDialogId);
+    const { chatId: toChatId } = this.parseDialogId(toDialogId);
+    const fromEntity = await this.client.getEntity(fromChatId);
+    const toEntity = await this.client.getEntity(toChatId);
+
+    const result = await this.client.forwardMessages(toEntity, {
+      messages: messageIds,
+      fromPeer: fromEntity,
+    });
+
+    this.messagesCache.clear();
+    const msgs = Array.isArray(result) ? result : [result];
+    return msgs
+      .filter((m): m is Api.Message => m instanceof Api.Message)
+      .map((m) => this.rawMessageToInfo(m));
+  }
+
+  // --- Pin / Unpin ---
+
+  async pinMessage(dialogId: string, messageId: number, silent?: boolean): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.pinMessage(entity, messageId, { notify: !silent });
+  }
+
+  async unpinMessage(dialogId: string, messageId: number): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.invoke(
+      new Api.messages.UpdatePinnedMessage({
+        peer: entity,
+        id: messageId,
+        unpin: true,
+      })
+    );
+  }
+
+  // --- Archive / Unarchive ---
+
+  async archiveChat(dialogId: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.invoke(
+      new Api.folders.EditPeerFolders({
+        folderPeers: [
+          new Api.InputFolderPeer({
+            peer: entity as unknown as Api.TypeInputPeer,
+            folderId: 1,
+          }),
+        ],
+      })
+    );
+  }
+
+  async unarchiveChat(dialogId: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    await this.client.invoke(
+      new Api.folders.EditPeerFolders({
+        folderPeers: [
+          new Api.InputFolderPeer({
+            peer: entity as unknown as Api.TypeInputPeer,
+            folderId: 0,
+          }),
+        ],
+      })
+    );
+  }
+
+  // --- Mute ---
+
+  async muteChat(dialogId: string, duration?: number): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    // duration: undefined = unmute, 0 = forever, >0 = seconds
+    let muteUntil: number;
+    if (duration === undefined) {
+      muteUntil = 0; // unmute
+    } else if (duration === 0) {
+      muteUntil = 2147483647; // max int32 = forever
+    } else {
+      muteUntil = Math.floor(Date.now() / 1000) + duration;
+    }
+
+    await this.client.invoke(
+      new Api.account.UpdateNotifySettings({
+        peer: new Api.InputNotifyPeer({ peer: entity as unknown as Api.TypeInputPeer }),
+        settings: new Api.InputPeerNotifySettings({
+          muteUntil,
+        }),
+      })
+    );
+  }
+
+  // --- Scheduled Messages ---
+
+  async sendMessageScheduled(dialogId: string, text: string, scheduleDate: number, replyTo?: number): Promise<MessageInfo> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId, topicId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const opts: any = { message: text, schedule: scheduleDate };
+    if (topicId) opts.replyTo = topicId;
+    if (replyTo) opts.replyTo = replyTo;
+
+    const msg = await this.client.sendMessage(entity, opts);
+    this.messagesCache.clear();
+    return this.rawMessageToInfo(msg);
+  }
+
+  async getScheduledMessages(dialogId: string): Promise<MessageInfo[]> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const result = await this.client.invoke(
+      new Api.messages.GetScheduledHistory({
+        peer: entity,
+        hash: bigInt(0),
+      })
+    );
+
+    const msgs = (result as any).messages || [];
+    return msgs
+      .filter((m: any): m is Api.Message => m instanceof Api.Message)
+      .map((m: Api.Message) => this.rawMessageToInfo(m));
+  }
+
+  // --- Drafts ---
+
+  async getDraft(dialogId: string): Promise<{ text: string; replyTo?: number; date?: number } | null> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const result = await this.client.invoke(
+      new Api.messages.GetPeerDialogs({
+        peers: [new Api.InputDialogPeer({ peer: entity as unknown as Api.TypeInputPeer })],
+      })
+    );
+
+    const dialog = (result as any).dialogs?.[0];
+    const draft = dialog?.draft;
+    if (!draft || draft.className === 'DraftMessageEmpty') return null;
+
+    return {
+      text: draft.message || '',
+      replyTo: draft.replyTo?.replyToMsgId,
+      date: draft.date,
+    };
+  }
+
+  async saveDraft(dialogId: string, text: string, replyTo?: number): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    await this.client.invoke(
+      new Api.messages.SaveDraft({
+        peer: entity,
+        message: text,
+        replyTo: replyTo
+          ? new Api.InputReplyToMessage({ replyToMsgId: replyTo })
+          : undefined,
+      })
+    );
+  }
+
+  async clearDraft(dialogId: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    await this.client.invoke(
+      new Api.messages.SaveDraft({
+        peer: entity,
+        message: '',
+      })
+    );
+  }
+
+  // --- Folders ---
+
+  async getFolders(): Promise<{ id: number; title: string }[]> {
+    if (!this.client) throw new Error('Not connected');
+    const result = await this.client.invoke(new Api.messages.GetDialogFilters());
+    const filters = (result as any).filters || result;
+    return (Array.isArray(filters) ? filters : [])
+      .filter((f: any) => f.className === 'DialogFilter' || f.className === 'DialogFilterChatlist')
+      .map((f: any) => ({
+        id: f.id,
+        title: f.title,
+      }));
+  }
+
+  async createFolder(title: string, includePeerIds?: string[], excludePeerIds?: string[]): Promise<{ id: number }> {
+    if (!this.client) throw new Error('Not connected');
+
+    // Get existing filters to determine next ID
+    const existing = await this.getFolders();
+    const nextId = existing.length > 0 ? Math.max(...existing.map((f) => f.id)) + 1 : 2;
+
+    const includePeers: Api.TypeInputPeer[] = [];
+    if (includePeerIds) {
+      for (const pid of includePeerIds) {
+        const e = await this.client.getEntity(pid);
+        includePeers.push(e as unknown as Api.TypeInputPeer);
+      }
+    }
+
+    const excludePeers: Api.TypeInputPeer[] = [];
+    if (excludePeerIds) {
+      for (const pid of excludePeerIds) {
+        const e = await this.client.getEntity(pid);
+        excludePeers.push(e as unknown as Api.TypeInputPeer);
+      }
+    }
+
+    await this.client.invoke(
+      new Api.messages.UpdateDialogFilter({
+        id: nextId,
+        filter: new Api.DialogFilter({
+          id: nextId,
+          title: title as unknown as Api.TypeTextWithEntities,
+          pinnedPeers: [],
+          includePeers,
+          excludePeers,
+        }),
+      })
+    );
+
+    return { id: nextId };
+  }
+
+  async updateFolder(folderId: number, title: string, includePeerIds?: string[], excludePeerIds?: string[]): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+
+    const includePeers: Api.TypeInputPeer[] = [];
+    if (includePeerIds) {
+      for (const pid of includePeerIds) {
+        const e = await this.client.getEntity(pid);
+        includePeers.push(e as unknown as Api.TypeInputPeer);
+      }
+    }
+
+    const excludePeers: Api.TypeInputPeer[] = [];
+    if (excludePeerIds) {
+      for (const pid of excludePeerIds) {
+        const e = await this.client.getEntity(pid);
+        excludePeers.push(e as unknown as Api.TypeInputPeer);
+      }
+    }
+
+    await this.client.invoke(
+      new Api.messages.UpdateDialogFilter({
+        id: folderId,
+        filter: new Api.DialogFilter({
+          id: folderId,
+          title: title as unknown as Api.TypeTextWithEntities,
+          pinnedPeers: [],
+          includePeers,
+          excludePeers,
+        }),
+      })
+    );
+  }
+
+  async deleteFolder(folderId: number): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    await this.client.invoke(
+      new Api.messages.UpdateDialogFilter({
+        id: folderId,
+      })
+    );
+  }
+
+  // --- Create Groups/Channels ---
+
+  async createGroup(title: string, userIds: string[], type: 'group' | 'supergroup' | 'channel'): Promise<Record<string, unknown>> {
+    if (!this.client) throw new Error('Not connected');
+
+    if (type === 'group') {
+      const users: Api.TypeInputUser[] = [];
+      for (const uid of userIds) {
+        const entity = await this.client.getEntity(uid);
+        users.push(entity as unknown as Api.TypeInputUser);
+      }
+
+      const result = await this.client.invoke(
+        new Api.messages.CreateChat({
+          title,
+          users,
+        })
+      );
+      const updates = result as any;
+      const chat = updates.chats?.[0];
+      return {
+        id: chat?.id?.toString(),
+        title: chat?.title || title,
+        type: 'group',
+      };
+    } else {
+      // supergroup or channel
+      const result = await this.client.invoke(
+        new Api.channels.CreateChannel({
+          title,
+          about: '',
+          megagroup: type === 'supergroup',
+          broadcast: type === 'channel',
+        })
+      );
+      const updates = result as any;
+      const channel = updates.chats?.[0];
+
+      // Invite users if any
+      if (userIds.length > 0 && channel) {
+        const users: Api.TypeInputUser[] = [];
+        for (const uid of userIds) {
+          const entity = await this.client.getEntity(uid);
+          users.push(entity as unknown as Api.TypeInputUser);
+        }
+        try {
+          await this.client.invoke(
+            new Api.channels.InviteToChannel({
+              channel: channel as unknown as Api.TypeInputChannel,
+              users,
+            })
+          );
+        } catch { /* some users may not be invitable */ }
+      }
+
+      return {
+        id: channel?.id?.toString(),
+        title: channel?.title || title,
+        type,
+      };
+    }
+  }
+
+  // --- Bot Inline Queries ---
+
+  async getInlineBotResults(botUsername: string, query: string, dialogId: string): Promise<Record<string, unknown>> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const bot = await this.client.getEntity(botUsername);
+    const peer = await this.client.getEntity(chatId);
+
+    const result = await this.client.invoke(
+      new Api.messages.GetInlineBotResults({
+        bot: bot as unknown as Api.TypeInputUser,
+        peer: peer as unknown as Api.TypeInputPeer,
+        query,
+        offset: '',
+      })
+    );
+
+    return {
+      queryId: (result as any).queryId?.toString(),
+      results: ((result as any).results || []).map((r: any) => ({
+        id: r.id,
+        type: r.type,
+        title: r.title || r.sendMessage?.message,
+      })),
+    };
+  }
+
+  async sendInlineBotResult(
+    botUsername: string,
+    queryId: string,
+    resultId: string,
+    dialogId: string,
+  ): Promise<Record<string, unknown>> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const peer = await this.client.getEntity(chatId);
+
+    const result = await this.client.invoke(
+      new Api.messages.SendInlineBotResult({
+        peer: peer as unknown as Api.TypeInputPeer,
+        queryId: bigInt(queryId),
+        id: resultId,
+        randomId: bigInt(Math.floor(Math.random() * 1e15)),
+      })
+    );
+
+    this.messagesCache.clear();
+    return { ok: true, updates: (result as any).className };
+  }
+
   async disconnect(): Promise<void> {
     if (this.client) {
       await this.client.disconnect();

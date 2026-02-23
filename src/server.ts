@@ -113,12 +113,15 @@ export async function createServer(telegram: TelegramService) {
     }
   );
 
-  app.post<{ Params: { dialogId: string }; Body: { text: string; replyTo?: number } }>(
+  app.post<{ Params: { dialogId: string }; Body: { text: string; replyTo?: number; scheduleDate?: number } }>(
     '/dialogs/:dialogId/messages',
     async (request) => {
       const { dialogId } = request.params;
-      const { text, replyTo } = request.body;
+      const { text, replyTo, scheduleDate } = request.body;
       if (!text) throw { statusCode: 400, message: 'text required' };
+      if (scheduleDate) {
+        return telegram.sendMessageScheduled(dialogId, text, scheduleDate, replyTo);
+      }
       return telegram.sendMessage(dialogId, text, replyTo);
     }
   );
@@ -176,6 +179,143 @@ export async function createServer(telegram: TelegramService) {
       if (!dialogId || !text) throw { statusCode: 400, message: 'dialogId, text required' };
       await telegram.editMessage(dialogId, parseInt(request.params.messageId, 10), text);
       return { ok: true };
+    }
+  );
+
+  // --- Forward Messages ---
+  app.post<{ Params: { messageId: string }; Body: { fromDialogId: string; toDialogId: string; messageIds?: number[] } }>(
+    '/messages/:messageId/forward',
+    async (request) => {
+      const { fromDialogId, toDialogId, messageIds } = request.body;
+      if (!fromDialogId || !toDialogId) throw { statusCode: 400, message: 'fromDialogId, toDialogId required' };
+      const ids = messageIds || [parseInt(request.params.messageId, 10)];
+      const forwarded = await telegram.forwardMessages(fromDialogId, toDialogId, ids);
+      return { ok: true, messages: forwarded };
+    }
+  );
+
+  // --- Pin / Unpin ---
+  app.post<{ Params: { messageId: string }; Body: { dialogId: string; silent?: boolean } }>(
+    '/messages/:messageId/pin',
+    async (request) => {
+      const { dialogId, silent } = request.body;
+      if (!dialogId) throw { statusCode: 400, message: 'dialogId required' };
+      await telegram.pinMessage(dialogId, parseInt(request.params.messageId, 10), silent);
+      return { ok: true };
+    }
+  );
+
+  app.post<{ Params: { messageId: string }; Body: { dialogId: string } }>(
+    '/messages/:messageId/unpin',
+    async (request) => {
+      const { dialogId } = request.body;
+      if (!dialogId) throw { statusCode: 400, message: 'dialogId required' };
+      await telegram.unpinMessage(dialogId, parseInt(request.params.messageId, 10));
+      return { ok: true };
+    }
+  );
+
+  // --- Archive / Unarchive ---
+  app.post<{ Params: { dialogId: string } }>('/dialogs/:dialogId/archive', async (request) => {
+    await telegram.archiveChat(request.params.dialogId);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { dialogId: string } }>('/dialogs/:dialogId/unarchive', async (request) => {
+    await telegram.unarchiveChat(request.params.dialogId);
+    return { ok: true };
+  });
+
+  // --- Mute ---
+  app.post<{ Params: { dialogId: string }; Body: { duration?: number } }>(
+    '/dialogs/:dialogId/mute',
+    async (request) => {
+      await telegram.muteChat(request.params.dialogId, request.body?.duration);
+      return { ok: true };
+    }
+  );
+
+  // --- Scheduled Messages ---
+  app.get<{ Params: { dialogId: string } }>('/dialogs/:dialogId/scheduled', async (request) => {
+    return telegram.getScheduledMessages(request.params.dialogId);
+  });
+
+  // --- Drafts ---
+  app.get<{ Params: { dialogId: string } }>('/dialogs/:dialogId/draft', async (request) => {
+    const draft = await telegram.getDraft(request.params.dialogId);
+    return draft || { text: null };
+  });
+
+  app.put<{ Params: { dialogId: string }; Body: { text: string; replyTo?: number } }>(
+    '/dialogs/:dialogId/draft',
+    async (request) => {
+      const { text, replyTo } = request.body;
+      if (!text) throw { statusCode: 400, message: 'text required' };
+      await telegram.saveDraft(request.params.dialogId, text, replyTo);
+      return { ok: true };
+    }
+  );
+
+  app.delete<{ Params: { dialogId: string } }>('/dialogs/:dialogId/draft', async (request) => {
+    await telegram.clearDraft(request.params.dialogId);
+    return { ok: true };
+  });
+
+  // --- Folders ---
+  app.get('/folders', async () => {
+    return telegram.getFolders();
+  });
+
+  app.post<{ Body: { title: string; includePeerIds?: string[]; excludePeerIds?: string[] } }>(
+    '/folders',
+    async (request) => {
+      const { title, includePeerIds, excludePeerIds } = request.body;
+      if (!title) throw { statusCode: 400, message: 'title required' };
+      return telegram.createFolder(title, includePeerIds, excludePeerIds);
+    }
+  );
+
+  app.put<{ Params: { folderId: string }; Body: { title: string; includePeerIds?: string[]; excludePeerIds?: string[] } }>(
+    '/folders/:folderId',
+    async (request) => {
+      const { title, includePeerIds, excludePeerIds } = request.body;
+      if (!title) throw { statusCode: 400, message: 'title required' };
+      await telegram.updateFolder(parseInt(request.params.folderId, 10), title, includePeerIds, excludePeerIds);
+      return { ok: true };
+    }
+  );
+
+  app.delete<{ Params: { folderId: string } }>('/folders/:folderId', async (request) => {
+    await telegram.deleteFolder(parseInt(request.params.folderId, 10));
+    return { ok: true };
+  });
+
+  // --- Create Groups/Channels ---
+  app.post<{ Body: { title: string; userIds: string[]; type: 'group' | 'supergroup' | 'channel' } }>(
+    '/groups',
+    async (request) => {
+      const { title, userIds, type } = request.body;
+      if (!title || !type) throw { statusCode: 400, message: 'title, type required' };
+      return telegram.createGroup(title, userIds || [], type);
+    }
+  );
+
+  // --- Bot Inline Queries ---
+  app.post<{ Body: { botUsername: string; query: string; dialogId: string } }>(
+    '/inline',
+    async (request) => {
+      const { botUsername, query, dialogId } = request.body;
+      if (!botUsername || query === undefined || !dialogId) throw { statusCode: 400, message: 'botUsername, query, dialogId required' };
+      return telegram.getInlineBotResults(botUsername, query, dialogId);
+    }
+  );
+
+  app.post<{ Body: { botUsername: string; queryId: string; resultId: string; dialogId: string } }>(
+    '/inline/send',
+    async (request) => {
+      const { botUsername, queryId, resultId, dialogId } = request.body;
+      if (!queryId || !resultId || !dialogId) throw { statusCode: 400, message: 'queryId, resultId, dialogId required' };
+      return telegram.sendInlineBotResult(botUsername, queryId, resultId, dialogId);
     }
   );
 
