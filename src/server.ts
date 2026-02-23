@@ -549,6 +549,17 @@ export async function createServer(telegram: TelegramService) {
     return { ok: true };
   });
 
+  // --- Read History (mark as read) ---
+  app.post<{ Params: { dialogId: string }; Body: { maxId?: number } }>(
+    '/dialogs/:dialogId/read',
+    async (request) => {
+      const { dialogId } = request.params;
+      const maxId = request.body?.maxId;
+      await telegram.readHistory(dialogId, maxId);
+      return { ok: true };
+    }
+  );
+
   // --- Get Single Message ---
   app.get<{ Params: { messageId: string }; Querystring: { dialogId: string } }>(
     '/messages/:messageId',
@@ -632,6 +643,51 @@ export async function createServer(telegram: TelegramService) {
     }
   );
 
+  // --- Ban / Unban ---
+  app.post<{ Params: { dialogId: string }; Body: { userId: string; deleteMessages?: boolean } }>(
+    '/dialogs/:dialogId/ban',
+    async (request) => {
+      const { userId, deleteMessages } = request.body;
+      if (!userId) throw { statusCode: 400, message: 'userId required' };
+      await telegram.banMember(request.params.dialogId, userId, deleteMessages);
+      return { ok: true };
+    }
+  );
+
+  app.post<{ Params: { dialogId: string }; Body: { userId: string } }>(
+    '/dialogs/:dialogId/unban',
+    async (request) => {
+      const { userId } = request.body;
+      if (!userId) throw { statusCode: 400, message: 'userId required' };
+      await telegram.unbanMember(request.params.dialogId, userId);
+      return { ok: true };
+    }
+  );
+
+  // --- Per-Member Permissions ---
+  app.put<{ Params: { dialogId: string; userId: string }; Body: Record<string, unknown> }>(
+    '/dialogs/:dialogId/members/:userId/permissions',
+    async (request) => {
+      const body = request.body as {
+        sendMessages?: boolean;
+        sendMedia?: boolean;
+        sendStickers?: boolean;
+        sendGifs?: boolean;
+        sendGames?: boolean;
+        sendInline?: boolean;
+        embedLinks?: boolean;
+        sendPolls?: boolean;
+        changeInfo?: boolean;
+        inviteUsers?: boolean;
+        pinMessages?: boolean;
+        manageTopics?: boolean;
+        untilDate?: number;
+      };
+      await telegram.setMemberPermissions(request.params.dialogId, request.params.userId, body);
+      return { ok: true };
+    }
+  );
+
   // --- Admin Management ---
   app.post<{ Params: { dialogId: string; userId: string }; Body: { rights: Record<string, boolean> } }>(
     '/dialogs/:dialogId/admins/:userId',
@@ -652,6 +708,13 @@ export async function createServer(telegram: TelegramService) {
   );
 
   // --- Invite Links ---
+  app.get<{ Params: { dialogId: string } }>(
+    '/dialogs/:dialogId/invite',
+    async (request) => {
+      return telegram.getPrimaryInviteLink(request.params.dialogId);
+    }
+  );
+
   app.post<{ Params: { dialogId: string }; Body: { expireDate?: number; usageLimit?: number; requestNeeded?: boolean; title?: string } }>(
     '/dialogs/:dialogId/invite',
     async (request) => {

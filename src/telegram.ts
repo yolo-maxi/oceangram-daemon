@@ -1487,6 +1487,33 @@ export class TelegramService {
     await this.client.markAsRead(entity);
   }
 
+  // --- Read History (mark as read) ---
+
+  async readHistory(dialogId: string, maxId?: number): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const inputEntity = await this.client.getInputEntity(chatId);
+
+    if (inputEntity instanceof Api.InputPeerChannel) {
+      await this.client.invoke(
+        new Api.channels.ReadHistory({
+          channel: new Api.InputChannel({
+            channelId: inputEntity.channelId,
+            accessHash: inputEntity.accessHash,
+          }),
+          maxId: maxId || 0,
+        })
+      );
+    } else {
+      await this.client.invoke(
+        new Api.messages.ReadHistory({
+          peer: inputEntity,
+          maxId: maxId || 0,
+        })
+      );
+    }
+  }
+
   // --- Get Single Message ---
 
   async getMessageById(dialogId: string, messageId: number): Promise<MessageInfo | null> {
@@ -2080,6 +2107,155 @@ export class TelegramService {
           userId: userEntity as unknown as Api.TypeInputUser,
         })
       );
+    }
+  }
+
+  // --- Ban / Unban ---
+
+  async banMember(dialogId: string, userId: string, deleteMessages = false): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const userEntity = await this.client.getEntity(userId);
+
+    if ((entity as any).className === 'Channel') {
+      await this.client.invoke(
+        new Api.channels.EditBanned({
+          channel: entity as unknown as Api.TypeInputChannel,
+          participant: userEntity as unknown as Api.TypeInputPeer,
+          bannedRights: new Api.ChatBannedRights({
+            untilDate: 0, // permanent
+            viewMessages: true,
+            sendMessages: true,
+            sendMedia: true,
+            sendStickers: true,
+            sendGifs: true,
+            sendGames: true,
+            sendInline: true,
+            embedLinks: true,
+          }),
+        })
+      );
+      if (deleteMessages) {
+        await this.client.invoke(
+          new Api.channels.DeleteParticipantHistory({
+            channel: entity as unknown as Api.TypeInputChannel,
+            participant: userEntity as unknown as Api.TypeInputPeer,
+          })
+        );
+      }
+    } else {
+      // Basic group: kick user (no ban concept in basic groups)
+      await this.client.invoke(
+        new Api.messages.DeleteChatUser({
+          chatId: bigInt(chatId),
+          userId: userEntity as unknown as Api.TypeInputUser,
+          revokeHistory: deleteMessages || undefined,
+        })
+      );
+    }
+  }
+
+  async unbanMember(dialogId: string, userId: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const userEntity = await this.client.getEntity(userId);
+
+    if ((entity as any).className === 'Channel') {
+      await this.client.invoke(
+        new Api.channels.EditBanned({
+          channel: entity as unknown as Api.TypeInputChannel,
+          participant: userEntity as unknown as Api.TypeInputPeer,
+          bannedRights: new Api.ChatBannedRights({ untilDate: 0 }),
+        })
+      );
+    } else {
+      // Basic groups don't have a ban list — nothing to unban
+      throw new Error('Unban not supported for basic groups');
+    }
+  }
+
+  // --- Per-Member Permissions ---
+
+  async setMemberPermissions(dialogId: string, userId: string, perms: {
+    sendMessages?: boolean;
+    sendMedia?: boolean;
+    sendStickers?: boolean;
+    sendGifs?: boolean;
+    sendGames?: boolean;
+    sendInline?: boolean;
+    embedLinks?: boolean;
+    sendPolls?: boolean;
+    changeInfo?: boolean;
+    inviteUsers?: boolean;
+    pinMessages?: boolean;
+    manageTopics?: boolean;
+    untilDate?: number;
+  }): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const userEntity = await this.client.getEntity(userId);
+
+    if ((entity as any).className !== 'Channel') {
+      throw new Error('Per-member permissions only supported for supergroups/channels');
+    }
+
+    // bannedRights: true = RESTRICTED
+    await this.client.invoke(
+      new Api.channels.EditBanned({
+        channel: entity as unknown as Api.TypeInputChannel,
+        participant: userEntity as unknown as Api.TypeInputPeer,
+        bannedRights: new Api.ChatBannedRights({
+          untilDate: perms.untilDate || 0,
+          sendMessages: perms.sendMessages === false ? true : undefined,
+          sendMedia: perms.sendMedia === false ? true : undefined,
+          sendStickers: perms.sendStickers === false ? true : undefined,
+          sendGifs: perms.sendGifs === false ? true : undefined,
+          sendGames: perms.sendGames === false ? true : undefined,
+          sendInline: perms.sendInline === false ? true : undefined,
+          embedLinks: perms.embedLinks === false ? true : undefined,
+          sendPolls: perms.sendPolls === false ? true : undefined,
+          changeInfo: perms.changeInfo === false ? true : undefined,
+          inviteUsers: perms.inviteUsers === false ? true : undefined,
+          pinMessages: perms.pinMessages === false ? true : undefined,
+          manageTopics: perms.manageTopics === false ? true : undefined,
+        }),
+      })
+    );
+  }
+
+  // --- Primary Invite Link ---
+
+  async getPrimaryInviteLink(dialogId: string): Promise<{ link: string }> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    if ((entity as any).className === 'Channel') {
+      const full = await this.client.invoke(
+        new Api.channels.GetFullChannel({
+          channel: entity as unknown as Api.TypeInputChannel,
+        })
+      );
+      const invite = (full as any).fullChat?.exportedInvite;
+      if (invite?.link) return { link: invite.link };
+      // If no exported invite, create one
+      const result = await this.client.invoke(
+        new Api.messages.ExportChatInvite({ peer: entity })
+      );
+      return { link: (result as Api.ChatInviteExported).link };
+    } else {
+      const full = await this.client.invoke(
+        new Api.messages.GetFullChat({ chatId: bigInt(chatId) })
+      );
+      const invite = (full as any).fullChat?.exportedInvite;
+      if (invite?.link) return { link: invite.link };
+      const result = await this.client.invoke(
+        new Api.messages.ExportChatInvite({ peer: entity })
+      );
+      return { link: (result as Api.ChatInviteExported).link };
     }
   }
 
