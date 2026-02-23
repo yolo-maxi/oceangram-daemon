@@ -366,6 +366,152 @@ export async function createServer(telegram: TelegramService) {
     reply.type(result.mimeType).send(result.buffer);
   });
 
+  // --- Privacy Settings ---
+  app.get('/settings/privacy', async () => {
+    return telegram.getPrivacySettings();
+  });
+
+  app.put<{ Body: { key: string; value: string } }>('/settings/privacy', async (request) => {
+    const { key, value } = request.body;
+    const validKeys = ['lastSeen', 'phoneNumber', 'profilePhoto', 'forwards', 'calls', 'groups'] as const;
+    const validValues = ['everybody', 'contacts', 'nobody'] as const;
+    if (!key || !validKeys.includes(key as typeof validKeys[number])) {
+      throw { statusCode: 400, message: 'key must be one of: lastSeen, phoneNumber, profilePhoto, forwards, calls, groups' };
+    }
+    if (!value || !validValues.includes(value as typeof validValues[number])) {
+      throw { statusCode: 400, message: 'value must be one of: everybody, contacts, nobody' };
+    }
+    await telegram.setPrivacySetting(
+      key as typeof validKeys[number],
+      value as typeof validValues[number],
+    );
+    return { ok: true };
+  });
+
+  // --- Account Settings ---
+  app.get('/settings/account', async () => {
+    return telegram.getAccountSettings();
+  });
+
+  app.put<{ Body: { firstName?: string; lastName?: string; bio?: string } }>('/settings/account', async (request) => {
+    const { firstName, lastName, bio } = request.body;
+    await telegram.updateProfile({ firstName, lastName, bio });
+    return { ok: true };
+  });
+
+  app.put<{ Body: { username: string } }>('/settings/username', async (request) => {
+    const { username } = request.body;
+    if (!username) throw { statusCode: 400, message: 'username required' };
+    await telegram.updateUsername(username);
+    return { ok: true };
+  });
+
+  app.put<{ Body: { data: string } }>('/settings/photo', async (request) => {
+    const { data } = request.body;
+    if (!data) throw { statusCode: 400, message: 'data (base64) required' };
+    await telegram.uploadProfilePhoto(data);
+    return { ok: true };
+  });
+
+  app.delete('/settings/photo', async () => {
+    await telegram.deleteProfilePhoto();
+    return { ok: true };
+  });
+
+  // --- Two-Step Verification (2FA) ---
+  app.get('/settings/2fa', async () => {
+    return telegram.get2FAStatus();
+  });
+
+  app.post<{ Body: { currentPassword?: string; newPassword: string; hint?: string; email?: string } }>(
+    '/settings/2fa',
+    async (request) => {
+      const { currentPassword, newPassword, hint, email } = request.body;
+      if (!newPassword) throw { statusCode: 400, message: 'newPassword required' };
+      await telegram.set2FA({ currentPassword, newPassword, hint, email });
+      return { ok: true };
+    }
+  );
+
+  app.delete<{ Body: { password: string } }>('/settings/2fa', async (request) => {
+    const { password } = request.body;
+    if (!password) throw { statusCode: 400, message: 'password required' };
+    await telegram.disable2FA(password);
+    return { ok: true };
+  });
+
+  // --- Active Sessions ---
+  app.get('/settings/sessions', async () => {
+    return telegram.getSessions();
+  });
+
+  app.delete<{ Params: { hash: string } }>('/settings/sessions/:hash', async (request) => {
+    await telegram.terminateSession(request.params.hash);
+    return { ok: true };
+  });
+
+  app.delete('/settings/sessions', async () => {
+    await telegram.terminateAllOtherSessions();
+    return { ok: true };
+  });
+
+  // --- Blocked Users ---
+  app.get<{ Querystring: { limit?: string; offset?: string } }>('/settings/blocked', async (request) => {
+    const limit = parseInt(request.query.limit || '20', 10);
+    const offset = parseInt(request.query.offset || '0', 10);
+    return telegram.getBlockedUsers(limit, offset);
+  });
+
+  app.post<{ Body: { userId: string } }>('/settings/blocked', async (request) => {
+    const { userId } = request.body;
+    if (!userId) throw { statusCode: 400, message: 'userId required' };
+    await telegram.blockUser(userId);
+    return { ok: true };
+  });
+
+  app.delete<{ Params: { userId: string } }>('/settings/blocked/:userId', async (request) => {
+    await telegram.unblockUser(request.params.userId);
+    return { ok: true };
+  });
+
+  // --- Notification Settings ---
+  app.get('/settings/notifications', async () => {
+    return telegram.getNotificationSettings();
+  });
+
+  app.put<{ Body: { scope: string; muteUntil?: number; sound?: string; showPreviews?: boolean } }>(
+    '/settings/notifications',
+    async (request) => {
+      const { scope, muteUntil, sound, showPreviews } = request.body;
+      const validScopes = ['private', 'group', 'channel'] as const;
+      if (!scope || !validScopes.includes(scope as typeof validScopes[number])) {
+        throw { statusCode: 400, message: 'scope must be one of: private, group, channel' };
+      }
+      await telegram.updateNotificationSettings(
+        scope as typeof validScopes[number],
+        { muteUntil, sound, showPreviews },
+      );
+      return { ok: true };
+    }
+  );
+
+  // --- Auto-Download Settings ---
+  app.get('/settings/autodownload', async () => {
+    return telegram.getAutoDownloadSettings();
+  });
+
+  app.put<{ Body: { photos: boolean; videos: boolean; files: boolean; maxFileSize?: number } }>(
+    '/settings/autodownload',
+    async (request) => {
+      const { photos, videos, files, maxFileSize } = request.body;
+      if (photos === undefined || videos === undefined || files === undefined) {
+        throw { statusCode: 400, message: 'photos, videos, files required (boolean)' };
+      }
+      await telegram.saveAutoDownloadSettings({ photos, videos, files, maxFileSize });
+      return { ok: true };
+    }
+  );
+
   // --- WebSocket Events ---
   app.register(async function (fastify) {
     fastify.get('/events', { websocket: true }, (socket) => {

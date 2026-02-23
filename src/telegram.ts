@@ -4,8 +4,53 @@ import { NewMessage, NewMessageEvent } from 'telegram/events';
 import { EditedMessage, EditedMessageEvent } from 'telegram/events/EditedMessage';
 import { DeletedMessage, DeletedMessageEvent } from 'telegram/events/DeletedMessage';
 import { CustomFile } from 'telegram/client/uploads';
+import { computeCheck } from 'telegram/Password';
 import bigInt from 'big-integer';
 import { getApiId, getApiHash, loadConfig, saveConfig } from './config';
+
+// --- Privacy key mapping ---
+type PrivacyKeyName = 'lastSeen' | 'phoneNumber' | 'profilePhoto' | 'forwards' | 'calls' | 'groups';
+type PrivacyValue = 'everybody' | 'contacts' | 'nobody';
+
+const PRIVACY_KEYS: Record<PrivacyKeyName, new () => Api.TypeInputPrivacyKey> = {
+  lastSeen: Api.InputPrivacyKeyStatusTimestamp,
+  phoneNumber: Api.InputPrivacyKeyPhoneNumber,
+  profilePhoto: Api.InputPrivacyKeyProfilePhoto,
+  forwards: Api.InputPrivacyKeyForwards,
+  calls: Api.InputPrivacyKeyPhoneCall,
+  groups: Api.InputPrivacyKeyChatInvite,
+};
+
+function privacyRulesToValue(rules: Api.TypePrivacyRule[]): PrivacyValue {
+  for (const rule of rules) {
+    if (rule instanceof Api.PrivacyValueAllowAll) return 'everybody';
+    if (rule instanceof Api.PrivacyValueAllowContacts) return 'contacts';
+    if (rule instanceof Api.PrivacyValueDisallowAll) return 'nobody';
+  }
+  return 'nobody';
+}
+
+function privacyValueToRules(value: PrivacyValue): Api.TypeInputPrivacyRule[] {
+  switch (value) {
+    case 'everybody':
+      return [new Api.InputPrivacyValueAllowAll()];
+    case 'contacts':
+      return [new Api.InputPrivacyValueAllowContacts(), new Api.InputPrivacyValueDisallowAll()];
+    case 'nobody':
+      return [new Api.InputPrivacyValueDisallowAll()];
+  }
+}
+
+// --- Notification scope mapping ---
+type NotificationScope = 'private' | 'group' | 'channel';
+
+function notifyScopeToInputPeer(scope: NotificationScope): Api.TypeInputNotifyPeer {
+  switch (scope) {
+    case 'private': return new Api.InputNotifyUsers();
+    case 'group': return new Api.InputNotifyChats();
+    case 'channel': return new Api.InputNotifyBroadcasts();
+  }
+}
 
 export interface DialogInfo {
   id: string;
@@ -1008,6 +1053,340 @@ export class TelegramService {
 
     this.messagesCache.clear();
     return { ok: true, updates: (result as any).className };
+  }
+
+  // --- Privacy Settings ---
+
+  async getPrivacySettings(): Promise<Record<PrivacyKeyName, PrivacyValue>> {
+    if (!this.client) throw new Error('Not connected');
+    const result: Record<string, PrivacyValue> = {} as Record<PrivacyKeyName, PrivacyValue>;
+    for (const [name, KeyClass] of Object.entries(PRIVACY_KEYS)) {
+      const resp = await this.client.invoke(
+        new Api.account.GetPrivacy({ key: new KeyClass() })
+      );
+      result[name] = privacyRulesToValue(resp.rules);
+    }
+    return result as Record<PrivacyKeyName, PrivacyValue>;
+  }
+
+  async setPrivacySetting(key: PrivacyKeyName, value: PrivacyValue): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const KeyClass = PRIVACY_KEYS[key];
+    if (!KeyClass) throw new Error(`Unknown privacy key: ${key}`);
+    await this.client.invoke(
+      new Api.account.SetPrivacy({
+        key: new KeyClass(),
+        rules: privacyValueToRules(value),
+      })
+    );
+  }
+
+  // --- Account Settings ---
+
+  async getAccountSettings(): Promise<{ firstName: string; lastName: string; username: string; bio: string; phone: string }> {
+    if (!this.client) throw new Error('Not connected');
+    const me = await this.client.getMe() as Api.User;
+    // Get bio from full user
+    const full = await this.client.invoke(
+      new Api.users.GetFullUser({ id: new Api.InputUserSelf() })
+    );
+    const userFull = full.fullUser as Api.UserFull;
+    return {
+      firstName: me.firstName || '',
+      lastName: me.lastName || '',
+      username: me.username || '',
+      bio: userFull.about || '',
+      phone: me.phone || '',
+    };
+  }
+
+  async updateProfile(params: { firstName?: string; lastName?: string; bio?: string }): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    await this.client.invoke(
+      new Api.account.UpdateProfile({
+        firstName: params.firstName,
+        lastName: params.lastName,
+        about: params.bio,
+      })
+    );
+  }
+
+  async updateUsername(username: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    await this.client.invoke(
+      new Api.account.UpdateUsername({ username })
+    );
+  }
+
+  async uploadProfilePhoto(data: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const buffer = Buffer.from(data, 'base64');
+    const file = new CustomFile('profile.jpg', buffer.length, '', buffer);
+    const uploaded = await this.client.uploadFile({
+      file: file,
+      workers: 1,
+    });
+    await this.client.invoke(
+      new Api.photos.UploadProfilePhoto({ file: uploaded })
+    );
+  }
+
+  async deleteProfilePhoto(): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    // Get current photos and delete the first one (current)
+    const photos = await this.client.invoke(
+      new Api.photos.GetUserPhotos({
+        userId: new Api.InputUserSelf(),
+        offset: 0,
+        maxId: bigInt(0),
+        limit: 1,
+      })
+    );
+    const photoList = photos.photos;
+    if (photoList && photoList.length > 0) {
+      const photo = photoList[0];
+      if (photo instanceof Api.Photo) {
+        await this.client.invoke(
+          new Api.photos.DeletePhotos({
+            id: [new Api.InputPhoto({
+              id: photo.id,
+              accessHash: photo.accessHash,
+              fileReference: photo.fileReference,
+            })],
+          })
+        );
+      }
+    }
+  }
+
+  // --- Two-Step Verification (2FA) ---
+
+  async get2FAStatus(): Promise<{ enabled: boolean; hasRecoveryEmail: boolean; hint?: string }> {
+    if (!this.client) throw new Error('Not connected');
+    const password = await this.client.invoke(new Api.account.GetPassword());
+    return {
+      enabled: password.hasPassword || false,
+      hasRecoveryEmail: password.hasRecovery || !!password.emailUnconfirmedPattern,
+      hint: password.hint || undefined,
+    };
+  }
+
+  async set2FA(params: { currentPassword?: string; newPassword: string; hint?: string; email?: string }): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const passwordInfo = await this.client.invoke(new Api.account.GetPassword());
+
+    let passwordCheck: Api.TypeInputCheckPasswordSRP;
+    if (passwordInfo.hasPassword && params.currentPassword) {
+      passwordCheck = await computeCheck(passwordInfo, params.currentPassword);
+    } else {
+      passwordCheck = new Api.InputCheckPasswordEmpty();
+    }
+
+    // Compute new password hash using the algo from server
+    const newPasswordCheck = await computeCheck(passwordInfo, params.newPassword);
+    const newAlgo = passwordInfo.newAlgo;
+    const newPasswordHash = (newPasswordCheck as Api.InputCheckPasswordSRP).M1;
+
+    await this.client.invoke(
+      new Api.account.UpdatePasswordSettings({
+        password: passwordCheck,
+        newSettings: new Api.account.PasswordInputSettings({
+          newAlgo,
+          newPasswordHash,
+          hint: params.hint || '',
+          email: params.email,
+        }),
+      })
+    );
+  }
+
+  async disable2FA(password: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const passwordInfo = await this.client.invoke(new Api.account.GetPassword());
+    const passwordCheck = await computeCheck(passwordInfo, password);
+
+    await this.client.invoke(
+      new Api.account.UpdatePasswordSettings({
+        password: passwordCheck,
+        newSettings: new Api.account.PasswordInputSettings({
+          newAlgo: new Api.PasswordKdfAlgoUnknown(),
+          newPasswordHash: Buffer.alloc(0),
+          hint: '',
+        }),
+      })
+    );
+  }
+
+  // --- Active Sessions ---
+
+  async getSessions(): Promise<Array<{
+    hash: string;
+    deviceModel: string;
+    platform: string;
+    systemVersion: string;
+    apiId: number;
+    appName: string;
+    appVersion: string;
+    dateCreated: number;
+    dateActive: number;
+    ip: string;
+    country: string;
+    region: string;
+    current: boolean;
+  }>> {
+    if (!this.client) throw new Error('Not connected');
+    const result = await this.client.invoke(new Api.account.GetAuthorizations());
+    return result.authorizations.map((auth) => ({
+      hash: auth.hash.toString(),
+      deviceModel: auth.deviceModel,
+      platform: auth.platform,
+      systemVersion: auth.systemVersion,
+      apiId: auth.apiId,
+      appName: auth.appName,
+      appVersion: auth.appVersion,
+      dateCreated: auth.dateCreated,
+      dateActive: auth.dateActive,
+      ip: auth.ip,
+      country: auth.country,
+      region: auth.region,
+      current: auth.current || false,
+    }));
+  }
+
+  async terminateSession(hash: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    await this.client.invoke(
+      new Api.account.ResetAuthorization({ hash: bigInt(hash) })
+    );
+  }
+
+  async terminateAllOtherSessions(): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    await this.client.invoke(new Api.auth.ResetAuthorizations());
+  }
+
+  // --- Blocked Users ---
+
+  async getBlockedUsers(limit = 20, offset = 0): Promise<Array<{ userId: string; date: number }>> {
+    if (!this.client) throw new Error('Not connected');
+    const result = await this.client.invoke(
+      new Api.contacts.GetBlocked({ offset, limit })
+    );
+    const blocked = result.blocked || [];
+    return blocked.map((b: Api.PeerBlocked) => {
+      const peerId = b.peerId;
+      const userId = peerId instanceof Api.PeerUser ? peerId.userId.toString() : peerId.toString();
+      return {
+        userId,
+        date: b.date || 0,
+      };
+    });
+  }
+
+  async blockUser(userId: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const entity = await this.client.getEntity(userId);
+    await this.client.invoke(
+      new Api.contacts.Block({ id: entity })
+    );
+  }
+
+  async unblockUser(userId: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const entity = await this.client.getEntity(userId);
+    await this.client.invoke(
+      new Api.contacts.Unblock({ id: entity })
+    );
+  }
+
+  // --- Notification Settings ---
+
+  async getNotificationSettings(): Promise<Record<NotificationScope, { muteUntil: number; sound: string; showPreviews: boolean }>> {
+    if (!this.client) throw new Error('Not connected');
+    const scopes: NotificationScope[] = ['private', 'group', 'channel'];
+    const result: Record<string, { muteUntil: number; sound: string; showPreviews: boolean }> = {} as Record<NotificationScope, { muteUntil: number; sound: string; showPreviews: boolean }>;
+
+    for (const scope of scopes) {
+      const peer = notifyScopeToInputPeer(scope);
+      const settings = await this.client.invoke(
+        new Api.account.GetNotifySettings({ peer })
+      ) as Api.PeerNotifySettings;
+      result[scope] = {
+        muteUntil: settings.muteUntil || 0,
+        sound: settings.iosSound instanceof Api.NotificationSoundDefault ? 'default' : 'none',
+        showPreviews: settings.showPreviews !== false,
+      };
+    }
+    return result as Record<NotificationScope, { muteUntil: number; sound: string; showPreviews: boolean }>;
+  }
+
+  async updateNotificationSettings(scope: NotificationScope, params: { muteUntil?: number; sound?: string; showPreviews?: boolean }): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const peer = notifyScopeToInputPeer(scope);
+
+    const soundObj = params.sound !== undefined
+      ? (params.sound === 'none' ? new Api.NotificationSoundNone() : new Api.NotificationSoundDefault())
+      : undefined;
+
+    await this.client.invoke(
+      new Api.account.UpdateNotifySettings({
+        peer,
+        settings: new Api.InputPeerNotifySettings({
+          muteUntil: params.muteUntil,
+          showPreviews: params.showPreviews,
+          sound: soundObj,
+        }),
+      })
+    );
+  }
+
+  // --- Auto-Download Settings ---
+
+  async getAutoDownloadSettings(): Promise<{
+    low: { disabled: boolean; photoSizeMax: number; videoSizeMax: string; fileSizeMax: string };
+    medium: { disabled: boolean; photoSizeMax: number; videoSizeMax: string; fileSizeMax: string };
+    high: { disabled: boolean; photoSizeMax: number; videoSizeMax: string; fileSizeMax: string };
+  }> {
+    if (!this.client) throw new Error('Not connected');
+    const result = await this.client.invoke(new Api.account.GetAutoDownloadSettings()) as unknown as {
+      low: Api.AutoDownloadSettings;
+      medium: Api.AutoDownloadSettings;
+      high: Api.AutoDownloadSettings;
+    };
+
+    const mapSettings = (s: Api.AutoDownloadSettings) => ({
+      disabled: s.disabled || false,
+      photoSizeMax: s.photoSizeMax || 0,
+      videoSizeMax: (s.videoSizeMax || '0').toString(),
+      fileSizeMax: (s.fileSizeMax || '0').toString(),
+    });
+
+    return {
+      low: mapSettings(result.low),
+      medium: mapSettings(result.medium),
+      high: mapSettings(result.high),
+    };
+  }
+
+  async saveAutoDownloadSettings(params: { photos: boolean; videos: boolean; files: boolean; maxFileSize?: number }): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    // If all disabled, set disabled flag
+    const allDisabled = !params.photos && !params.videos && !params.files;
+    const maxSize = params.maxFileSize || 10 * 1024 * 1024; // default 10MB
+
+    await this.client.invoke(
+      new Api.account.SaveAutoDownloadSettings({
+        settings: new Api.AutoDownloadSettings({
+          disabled: allDisabled,
+          photoSizeMax: params.photos ? maxSize : 0,
+          videoSizeMax: params.videos ? bigInt(maxSize) : bigInt(0),
+          fileSizeMax: params.files ? bigInt(maxSize) : bigInt(0),
+          videoUploadMaxbitrate: 50,
+          smallQueueActiveOperationsMax: 5,
+          largeQueueActiveOperationsMax: 2,
+        }),
+      })
+    );
   }
 
   async disconnect(): Promise<void> {
