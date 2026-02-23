@@ -91,9 +91,9 @@ export type TelegramEvent =
   | { type: 'newMessage'; dialogId: string; message: MessageInfo }
   | { type: 'editedMessage'; dialogId: string; message: MessageInfo }
   | { type: 'deletedMessage'; dialogId: string; messageIds: number[] }
-  | { type: 'typing'; dialogId: string; userId: string }
+  | { type: 'typing'; dialogId: string; userId: string; action: string }
   | { type: 'userStatus'; userId: string; online: boolean; lastSeen?: number }
-  | { type: 'readHistory'; dialogId: string; maxId: number };
+  | { type: 'readHistory'; dialogId: string; maxId: number; direction: 'incoming' | 'outgoing' };
 
 export type EventListener = (event: TelegramEvent) => void;
 
@@ -245,6 +245,87 @@ export class TelegramService {
         messageIds: ids,
       });
     }, new DeletedMessage({}));
+
+    // Raw update handler for typing + read receipts
+    this.client.addEventHandler((update: Api.TypeUpdate) => {
+      // Typing events
+      if (update instanceof Api.UpdateUserTyping) {
+        const actionName = (update.action as any)?.className || 'typing';
+        this.emit({
+          type: 'typing',
+          dialogId: update.userId.toString(),
+          userId: update.userId.toString(),
+          action: actionName,
+        });
+      } else if (update instanceof Api.UpdateChatUserTyping) {
+        const actionName = (update.action as any)?.className || 'typing';
+        const fromId = update.fromId;
+        let userId = '';
+        if (fromId instanceof Api.PeerUser) userId = fromId.userId.toString();
+        else if (fromId instanceof Api.PeerChannel) userId = fromId.channelId.toString();
+        else if (fromId instanceof Api.PeerChat) userId = fromId.chatId.toString();
+        this.emit({
+          type: 'typing',
+          dialogId: update.chatId.toString(),
+          userId,
+          action: actionName,
+        });
+      } else if (update instanceof Api.UpdateChannelUserTyping) {
+        const actionName = (update.action as any)?.className || 'typing';
+        const fromId = update.fromId;
+        let userId = '';
+        if (fromId instanceof Api.PeerUser) userId = fromId.userId.toString();
+        else if (fromId instanceof Api.PeerChannel) userId = fromId.channelId.toString();
+        else if (fromId instanceof Api.PeerChat) userId = fromId.chatId.toString();
+        this.emit({
+          type: 'typing',
+          dialogId: update.channelId.toString(),
+          userId,
+          action: actionName,
+        });
+      }
+
+      // Read receipt events
+      if (update instanceof Api.UpdateReadHistoryInbox) {
+        const peer = update.peer;
+        let dialogId = '';
+        if (peer instanceof Api.PeerUser) dialogId = peer.userId.toString();
+        else if (peer instanceof Api.PeerChat) dialogId = peer.chatId.toString();
+        else if (peer instanceof Api.PeerChannel) dialogId = peer.channelId.toString();
+        this.emit({
+          type: 'readHistory',
+          dialogId,
+          maxId: update.maxId,
+          direction: 'incoming',
+        });
+      } else if (update instanceof Api.UpdateReadHistoryOutbox) {
+        const peer = update.peer;
+        let dialogId = '';
+        if (peer instanceof Api.PeerUser) dialogId = peer.userId.toString();
+        else if (peer instanceof Api.PeerChat) dialogId = peer.chatId.toString();
+        else if (peer instanceof Api.PeerChannel) dialogId = peer.channelId.toString();
+        this.emit({
+          type: 'readHistory',
+          dialogId,
+          maxId: update.maxId,
+          direction: 'outgoing',
+        });
+      } else if (update instanceof Api.UpdateReadChannelInbox) {
+        this.emit({
+          type: 'readHistory',
+          dialogId: update.channelId.toString(),
+          maxId: update.maxId,
+          direction: 'incoming',
+        });
+      } else if (update instanceof Api.UpdateReadChannelOutbox) {
+        this.emit({
+          type: 'readHistory',
+          dialogId: update.channelId.toString(),
+          maxId: update.maxId,
+          direction: 'outgoing',
+        });
+      }
+    });
   }
 
   private rawMessageToInfo(msg: Api.Message): MessageInfo {
@@ -1786,6 +1867,582 @@ export class TelegramService {
       })
     );
     this.forumTopicsCache.delete(chatId);
+  }
+
+  // --- Edit Group/Channel Info ---
+
+  async editDialogInfo(dialogId: string, params: { title?: string; about?: string }): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    if ((entity as any).className === 'Channel') {
+      // supergroup or channel
+      if (params.title) {
+        await this.client.invoke(
+          new Api.channels.EditTitle({
+            channel: entity as unknown as Api.TypeInputChannel,
+            title: params.title,
+          })
+        );
+      }
+      if (params.about !== undefined) {
+        await this.client.invoke(
+          new Api.messages.EditChatAbout({
+            peer: entity,
+            about: params.about,
+          })
+        );
+      }
+    } else {
+      // basic group
+      if (params.title) {
+        await this.client.invoke(
+          new Api.messages.EditChatTitle({
+            chatId: bigInt(chatId),
+            title: params.title,
+          })
+        );
+      }
+      if (params.about !== undefined) {
+        await this.client.invoke(
+          new Api.messages.EditChatAbout({
+            peer: entity,
+            about: params.about,
+          })
+        );
+      }
+    }
+  }
+
+  async editDialogPhoto(dialogId: string, base64Data: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const buffer = Buffer.from(base64Data, 'base64');
+    const file = new CustomFile('photo.jpg', buffer.length, '', buffer);
+    const uploaded = await this.client.uploadFile({ file, workers: 1 });
+    const inputPhoto = new Api.InputChatUploadedPhoto({ file: uploaded });
+
+    if ((entity as any).className === 'Channel') {
+      await this.client.invoke(
+        new Api.channels.EditPhoto({
+          channel: entity as unknown as Api.TypeInputChannel,
+          photo: inputPhoto,
+        })
+      );
+    } else {
+      await this.client.invoke(
+        new Api.messages.EditChatPhoto({
+          chatId: bigInt(chatId),
+          photo: inputPhoto,
+        })
+      );
+    }
+  }
+
+  // --- Members ---
+
+  async getMembers(dialogId: string, opts: {
+    limit?: number;
+    offset?: number;
+    filter?: 'all' | 'admins' | 'kicked' | 'banned' | 'bots';
+    q?: string;
+  }): Promise<{ members: Array<{ userId: string; firstName: string; lastName: string; username: string; role: string; joinDate: number }>; count: number }> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const limit = opts.limit || 100;
+    const offset = opts.offset || 0;
+
+    let channelFilter: Api.TypeChannelParticipantsFilter;
+    switch (opts.filter) {
+      case 'admins':
+        channelFilter = new Api.ChannelParticipantsAdmins();
+        break;
+      case 'kicked':
+        channelFilter = new Api.ChannelParticipantsKicked({ q: opts.q || '' });
+        break;
+      case 'banned':
+        channelFilter = new Api.ChannelParticipantsBanned({ q: opts.q || '' });
+        break;
+      case 'bots':
+        channelFilter = new Api.ChannelParticipantsBots();
+        break;
+      default:
+        channelFilter = opts.q
+          ? new Api.ChannelParticipantsSearch({ q: opts.q })
+          : new Api.ChannelParticipantsRecent();
+        break;
+    }
+
+    const result = await this.client.invoke(
+      new Api.channels.GetParticipants({
+        channel: entity as unknown as Api.TypeInputChannel,
+        filter: channelFilter,
+        offset,
+        limit,
+        hash: bigInt(0),
+      })
+    );
+
+    const participants = (result as any).participants || [];
+    const usersMap = new Map<string, any>();
+    for (const u of ((result as any).users || [])) {
+      usersMap.set(u.id.toString(), u);
+    }
+
+    const members = participants.map((p: any) => {
+      let peerId: string;
+      if (p.userId) {
+        peerId = p.userId.toString();
+      } else if (p.peer instanceof Api.PeerUser) {
+        peerId = p.peer.userId.toString();
+      } else {
+        peerId = '';
+      }
+      const user = usersMap.get(peerId);
+      let role = 'member';
+      if (p.className === 'ChannelParticipantCreator') role = 'creator';
+      else if (p.className === 'ChannelParticipantAdmin') role = 'admin';
+      else if (p.className === 'ChannelParticipantBanned') role = 'banned';
+      else if (p.className === 'ChannelParticipantLeft') role = 'left';
+
+      return {
+        userId: peerId,
+        firstName: user?.firstName || '',
+        lastName: user?.lastName || '',
+        username: user?.username || '',
+        role,
+        joinDate: p.date || 0,
+      };
+    });
+
+    return { members, count: (result as any).count || members.length };
+  }
+
+  async addMembers(dialogId: string, userIds: string[]): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const users: Api.TypeInputUser[] = [];
+    for (const uid of userIds) {
+      const u = await this.client.getEntity(uid);
+      users.push(u as unknown as Api.TypeInputUser);
+    }
+    await this.client.invoke(
+      new Api.channels.InviteToChannel({
+        channel: entity as unknown as Api.TypeInputChannel,
+        users,
+      })
+    );
+  }
+
+  async removeMember(dialogId: string, userId: string, ban = false): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const userEntity = await this.client.getEntity(userId);
+
+    if ((entity as any).className === 'Channel') {
+      await this.client.invoke(
+        new Api.channels.EditBanned({
+          channel: entity as unknown as Api.TypeInputChannel,
+          participant: userEntity as unknown as Api.TypeInputPeer,
+          bannedRights: new Api.ChatBannedRights({
+            untilDate: ban ? 0 : Math.floor(Date.now() / 1000) + 60, // kick = ban for 60s
+            viewMessages: true,
+            sendMessages: true,
+            sendMedia: true,
+            sendStickers: true,
+            sendGifs: true,
+            sendGames: true,
+            sendInline: true,
+            embedLinks: true,
+          }),
+        })
+      );
+      // If just kick (not permanent ban), unban after a moment
+      if (!ban) {
+        await this.client.invoke(
+          new Api.channels.EditBanned({
+            channel: entity as unknown as Api.TypeInputChannel,
+            participant: userEntity as unknown as Api.TypeInputPeer,
+            bannedRights: new Api.ChatBannedRights({ untilDate: 0 }),
+          })
+        );
+      }
+    } else {
+      // basic group
+      await this.client.invoke(
+        new Api.messages.DeleteChatUser({
+          chatId: bigInt(chatId),
+          userId: userEntity as unknown as Api.TypeInputUser,
+        })
+      );
+    }
+  }
+
+  // --- Admin Management ---
+
+  async promoteAdmin(dialogId: string, userId: string, rights: {
+    changeInfo?: boolean;
+    postMessages?: boolean;
+    editMessages?: boolean;
+    deleteMessages?: boolean;
+    banUsers?: boolean;
+    inviteUsers?: boolean;
+    pinMessages?: boolean;
+    manageTopics?: boolean;
+    addAdmins?: boolean;
+    anonymous?: boolean;
+    manageCall?: boolean;
+    other?: boolean;
+  }): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const userEntity = await this.client.getEntity(userId);
+
+    await this.client.invoke(
+      new Api.channels.EditAdmin({
+        channel: entity as unknown as Api.TypeInputChannel,
+        userId: userEntity as unknown as Api.TypeInputUser,
+        adminRights: new Api.ChatAdminRights({
+          changeInfo: rights.changeInfo,
+          postMessages: rights.postMessages,
+          editMessages: rights.editMessages,
+          deleteMessages: rights.deleteMessages,
+          banUsers: rights.banUsers,
+          inviteUsers: rights.inviteUsers,
+          pinMessages: rights.pinMessages,
+          manageTopics: rights.manageTopics,
+          addAdmins: rights.addAdmins,
+          anonymous: rights.anonymous,
+          manageCall: rights.manageCall,
+          other: rights.other,
+        }),
+        rank: '',
+      })
+    );
+  }
+
+  async demoteAdmin(dialogId: string, userId: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const userEntity = await this.client.getEntity(userId);
+
+    await this.client.invoke(
+      new Api.channels.EditAdmin({
+        channel: entity as unknown as Api.TypeInputChannel,
+        userId: userEntity as unknown as Api.TypeInputUser,
+        adminRights: new Api.ChatAdminRights({}),
+        rank: '',
+      })
+    );
+  }
+
+  // --- Invite Links ---
+
+  async createInviteLink(dialogId: string, params: {
+    expireDate?: number;
+    usageLimit?: number;
+    requestNeeded?: boolean;
+    title?: string;
+  }): Promise<{ link: string; expireDate?: number; usageLimit?: number; usage: number; title?: string }> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const result = await this.client.invoke(
+      new Api.messages.ExportChatInvite({
+        peer: entity,
+        expireDate: params.expireDate,
+        usageLimit: params.usageLimit,
+        requestNeeded: params.requestNeeded,
+        title: params.title,
+      })
+    );
+
+    const invite = result as Api.ChatInviteExported;
+    return {
+      link: invite.link,
+      expireDate: invite.expireDate,
+      usageLimit: invite.usageLimit,
+      usage: invite.usage || 0,
+      title: invite.title,
+    };
+  }
+
+  async getInviteLinks(dialogId: string, opts: {
+    limit?: number;
+    revoked?: boolean;
+  }): Promise<Array<{ link: string; expireDate?: number; usageLimit?: number; usage: number; title?: string; revoked: boolean }>> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+    const me = await this.client.getMe() as Api.User;
+
+    const result = await this.client.invoke(
+      new Api.messages.GetExportedChatInvites({
+        peer: entity,
+        adminId: me as unknown as Api.TypeInputUser,
+        revoked: opts.revoked || false,
+        limit: opts.limit || 50,
+      })
+    );
+
+    return ((result as any).invites || []).map((inv: Api.ChatInviteExported) => ({
+      link: inv.link,
+      expireDate: inv.expireDate,
+      usageLimit: inv.usageLimit,
+      usage: inv.usage || 0,
+      title: inv.title,
+      revoked: inv.revoked || false,
+    }));
+  }
+
+  async revokeInviteLink(dialogId: string, link: string): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    await this.client.invoke(
+      new Api.messages.EditExportedChatInvite({
+        peer: entity,
+        link,
+        revoked: true,
+      })
+    );
+  }
+
+  // --- Join / Leave ---
+
+  async joinChat(params: { link?: string; username?: string }): Promise<{ dialogId: string }> {
+    if (!this.client) throw new Error('Not connected');
+
+    if (params.link) {
+      // Extract hash from invite link
+      const hash = params.link.replace(/^https?:\/\/t\.me\/\+/, '').replace(/^https?:\/\/t\.me\/joinchat\//, '');
+      const result = await this.client.invoke(
+        new Api.messages.ImportChatInvite({ hash })
+      );
+      const chat = (result as any).chats?.[0];
+      return { dialogId: chat?.id?.toString() || '' };
+    } else if (params.username) {
+      const entity = await this.client.getEntity(params.username);
+      await this.client.invoke(
+        new Api.channels.JoinChannel({
+          channel: entity as unknown as Api.TypeInputChannel,
+        })
+      );
+      return { dialogId: (entity as any).id?.toString() || '' };
+    }
+
+    throw new Error('Either link or username required');
+  }
+
+  // leaveChat already exists above
+
+  // --- Permissions ---
+
+  async getDefaultPermissions(dialogId: string): Promise<Record<string, boolean>> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    let bannedRights: Api.ChatBannedRights | undefined;
+
+    if ((entity as any).className === 'Channel') {
+      const full = await this.client.invoke(
+        new Api.channels.GetFullChannel({
+          channel: entity as unknown as Api.TypeInputChannel,
+        })
+      );
+      const chat = (full as any).chats?.[0];
+      bannedRights = chat?.defaultBannedRights;
+    } else {
+      const full = await this.client.invoke(
+        new Api.messages.GetFullChat({ chatId: bigInt(chatId) })
+      );
+      const chat = (full as any).chats?.[0];
+      bannedRights = chat?.defaultBannedRights;
+    }
+
+    if (!bannedRights) return {};
+
+    // Return inverted: true = ALLOWED (bannedRights means "restricted when true")
+    return {
+      sendMessages: !bannedRights.sendMessages,
+      sendMedia: !bannedRights.sendMedia,
+      sendStickers: !bannedRights.sendStickers,
+      sendGifs: !bannedRights.sendGifs,
+      sendGames: !bannedRights.sendGames,
+      sendInline: !bannedRights.sendInline,
+      embedLinks: !bannedRights.embedLinks,
+      sendPolls: !bannedRights.sendPolls,
+      changeInfo: !bannedRights.changeInfo,
+      inviteUsers: !bannedRights.inviteUsers,
+      pinMessages: !bannedRights.pinMessages,
+      manageTopics: !bannedRights.manageTopics,
+    };
+  }
+
+  async setDefaultPermissions(dialogId: string, perms: {
+    sendMessages?: boolean;
+    sendMedia?: boolean;
+    sendStickers?: boolean;
+    sendGifs?: boolean;
+    sendGames?: boolean;
+    sendInline?: boolean;
+    embedLinks?: boolean;
+    sendPolls?: boolean;
+    changeInfo?: boolean;
+    inviteUsers?: boolean;
+    pinMessages?: boolean;
+    manageTopics?: boolean;
+  }): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    // bannedRights = inverted: true means RESTRICTED
+    await this.client.invoke(
+      new Api.messages.EditChatDefaultBannedRights({
+        peer: entity,
+        bannedRights: new Api.ChatBannedRights({
+          untilDate: 0,
+          sendMessages: perms.sendMessages === false ? true : undefined,
+          sendMedia: perms.sendMedia === false ? true : undefined,
+          sendStickers: perms.sendStickers === false ? true : undefined,
+          sendGifs: perms.sendGifs === false ? true : undefined,
+          sendGames: perms.sendGames === false ? true : undefined,
+          sendInline: perms.sendInline === false ? true : undefined,
+          embedLinks: perms.embedLinks === false ? true : undefined,
+          sendPolls: perms.sendPolls === false ? true : undefined,
+          changeInfo: perms.changeInfo === false ? true : undefined,
+          inviteUsers: perms.inviteUsers === false ? true : undefined,
+          pinMessages: perms.pinMessages === false ? true : undefined,
+          manageTopics: perms.manageTopics === false ? true : undefined,
+        }),
+      })
+    );
+  }
+
+  // --- Slow Mode ---
+
+  async setSlowMode(dialogId: string, seconds: number): Promise<void> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    await this.client.invoke(
+      new Api.channels.ToggleSlowMode({
+        channel: entity as unknown as Api.TypeInputChannel,
+        seconds,
+      })
+    );
+  }
+
+  // --- Bot Callback ---
+
+  async getBotCallbackAnswer(dialogId: string, messageId: number, data: string): Promise<{ message?: string; alert?: boolean; url?: string }> {
+    if (!this.client) throw new Error('Not connected');
+    const { chatId } = this.parseDialogId(dialogId);
+    const entity = await this.client.getEntity(chatId);
+
+    const result = await this.client.invoke(
+      new Api.messages.GetBotCallbackAnswer({
+        peer: entity,
+        msgId: messageId,
+        data: Buffer.from(data),
+      })
+    );
+
+    return {
+      message: result.message || undefined,
+      alert: result.alert || false,
+      url: result.url || undefined,
+    };
+  }
+
+  // --- Contacts ---
+
+  async getContacts(limit?: number): Promise<Array<{ userId: string; firstName: string; lastName: string; username: string; phone: string }>> {
+    if (!this.client) throw new Error('Not connected');
+
+    const result = await this.client.invoke(
+      new Api.contacts.GetContacts({ hash: bigInt(0) })
+    );
+
+    const users = (result as any).users || [];
+    const contacts = users.map((u: any) => ({
+      userId: u.id.toString(),
+      firstName: u.firstName || '',
+      lastName: u.lastName || '',
+      username: u.username || '',
+      phone: u.phone || '',
+    }));
+
+    return limit ? contacts.slice(0, limit) : contacts;
+  }
+
+  async searchContacts(q: string, limit = 20): Promise<{
+    users: Array<{ id: string; name: string; username?: string }>;
+    chats: Array<{ id: string; name: string; username?: string }>;
+  }> {
+    if (!this.client) throw new Error('Not connected');
+
+    const result = await this.client.invoke(
+      new Api.contacts.Search({ q, limit })
+    );
+
+    const users = ((result as any).users || []).map((u: any) => ({
+      id: u.id.toString(),
+      name: [u.firstName, u.lastName].filter(Boolean).join(' ') || u.username || 'Unknown',
+      username: u.username,
+    }));
+
+    const chats = ((result as any).chats || []).map((c: any) => ({
+      id: c.id.toString(),
+      name: c.title || 'Unknown',
+      username: c.username,
+    }));
+
+    return { users, chats };
+  }
+
+  // --- Saved Messages ---
+
+  async getSavedMessages(limit = 20, offsetId?: number): Promise<MessageInfo[]> {
+    if (!this.client) throw new Error('Not connected');
+
+    const me = await this.client.getMe() as Api.User;
+    const opts: any = { limit };
+    if (offsetId) opts.offsetId = offsetId;
+
+    const msgs = await this.client.getMessages(me, opts);
+    const results: MessageInfo[] = [];
+
+    const senderIds = Array.from(new Set(msgs.map((m: any) => m.senderId?.toString()).filter(Boolean))) as string[];
+    const senderNames = new Map<string, string>();
+    await Promise.all(senderIds.map(async (sid) => {
+      try {
+        const sender = await this.client!.getEntity(sid);
+        senderNames.set(sid, this.getEntityName(sender));
+      } catch { /* ignore */ }
+    }));
+
+    for (const msg of msgs) {
+      const info = this.rawMessageToInfo(msg);
+      const sid = msg.senderId?.toString();
+      if (sid && senderNames.has(sid)) {
+        info.senderName = senderNames.get(sid)!;
+      }
+      results.push(info);
+    }
+    return results.reverse();
   }
 
   async disconnect(): Promise<void> {

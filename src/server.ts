@@ -578,6 +578,183 @@ export async function createServer(telegram: TelegramService) {
     return { ok: true };
   });
 
+  // --- Edit Group/Channel Info ---
+  app.patch<{ Params: { dialogId: string }; Body: { title?: string; about?: string } }>(
+    '/dialogs/:dialogId',
+    async (request) => {
+      const { title, about } = request.body;
+      if (!title && about === undefined) throw { statusCode: 400, message: 'title or about required' };
+      await telegram.editDialogInfo(request.params.dialogId, { title, about });
+      return { ok: true };
+    }
+  );
+
+  app.put<{ Params: { dialogId: string }; Body: { data: string } }>(
+    '/dialogs/:dialogId/photo',
+    async (request) => {
+      const { data } = request.body;
+      if (!data) throw { statusCode: 400, message: 'data (base64) required' };
+      await telegram.editDialogPhoto(request.params.dialogId, data);
+      return { ok: true };
+    }
+  );
+
+  // --- Members ---
+  app.get<{ Params: { dialogId: string }; Querystring: { limit?: string; offset?: string; filter?: string; q?: string } }>(
+    '/dialogs/:dialogId/members',
+    async (request) => {
+      const { dialogId } = request.params;
+      const { limit, offset, filter, q } = request.query;
+      return telegram.getMembers(dialogId, {
+        limit: limit ? parseInt(limit, 10) : undefined,
+        offset: offset ? parseInt(offset, 10) : undefined,
+        filter: filter as 'all' | 'admins' | 'kicked' | 'banned' | 'bots' | undefined,
+        q,
+      });
+    }
+  );
+
+  app.post<{ Params: { dialogId: string }; Body: { userIds: string[] } }>(
+    '/dialogs/:dialogId/members',
+    async (request) => {
+      const { userIds } = request.body;
+      if (!userIds || !userIds.length) throw { statusCode: 400, message: 'userIds required' };
+      await telegram.addMembers(request.params.dialogId, userIds);
+      return { ok: true };
+    }
+  );
+
+  app.delete<{ Params: { dialogId: string; userId: string }; Body: { ban?: boolean } }>(
+    '/dialogs/:dialogId/members/:userId',
+    async (request) => {
+      await telegram.removeMember(request.params.dialogId, request.params.userId, request.body?.ban);
+      return { ok: true };
+    }
+  );
+
+  // --- Admin Management ---
+  app.post<{ Params: { dialogId: string; userId: string }; Body: { rights: Record<string, boolean> } }>(
+    '/dialogs/:dialogId/admins/:userId',
+    async (request) => {
+      const { rights } = request.body;
+      if (!rights) throw { statusCode: 400, message: 'rights required' };
+      await telegram.promoteAdmin(request.params.dialogId, request.params.userId, rights);
+      return { ok: true };
+    }
+  );
+
+  app.delete<{ Params: { dialogId: string; userId: string } }>(
+    '/dialogs/:dialogId/admins/:userId',
+    async (request) => {
+      await telegram.demoteAdmin(request.params.dialogId, request.params.userId);
+      return { ok: true };
+    }
+  );
+
+  // --- Invite Links ---
+  app.post<{ Params: { dialogId: string }; Body: { expireDate?: number; usageLimit?: number; requestNeeded?: boolean; title?: string } }>(
+    '/dialogs/:dialogId/invite',
+    async (request) => {
+      return telegram.createInviteLink(request.params.dialogId, request.body || {});
+    }
+  );
+
+  app.get<{ Params: { dialogId: string }; Querystring: { limit?: string; revoked?: string } }>(
+    '/dialogs/:dialogId/invites',
+    async (request) => {
+      const { limit, revoked } = request.query;
+      return telegram.getInviteLinks(request.params.dialogId, {
+        limit: limit ? parseInt(limit, 10) : undefined,
+        revoked: revoked === 'true',
+      });
+    }
+  );
+
+  app.delete<{ Params: { dialogId: string }; Body: { link: string } }>(
+    '/dialogs/:dialogId/invites',
+    async (request) => {
+      const { link } = request.body;
+      if (!link) throw { statusCode: 400, message: 'link required' };
+      await telegram.revokeInviteLink(request.params.dialogId, link);
+      return { ok: true };
+    }
+  );
+
+  // --- Join ---
+  app.post<{ Body: { link?: string; username?: string } }>(
+    '/join',
+    async (request) => {
+      const { link, username } = request.body;
+      if (!link && !username) throw { statusCode: 400, message: 'link or username required' };
+      return telegram.joinChat({ link, username });
+    }
+  );
+
+  // --- Permissions ---
+  app.get<{ Params: { dialogId: string } }>(
+    '/dialogs/:dialogId/permissions',
+    async (request) => {
+      return telegram.getDefaultPermissions(request.params.dialogId);
+    }
+  );
+
+  app.put<{ Params: { dialogId: string }; Body: Record<string, boolean> }>(
+    '/dialogs/:dialogId/permissions',
+    async (request) => {
+      await telegram.setDefaultPermissions(request.params.dialogId, request.body);
+      return { ok: true };
+    }
+  );
+
+  // --- Slow Mode ---
+  app.put<{ Params: { dialogId: string }; Body: { seconds: number } }>(
+    '/dialogs/:dialogId/slowmode',
+    async (request) => {
+      const { seconds } = request.body;
+      if (seconds === undefined) throw { statusCode: 400, message: 'seconds required' };
+      await telegram.setSlowMode(request.params.dialogId, seconds);
+      return { ok: true };
+    }
+  );
+
+  // --- Bot Callback ---
+  app.post<{ Body: { messageId: number; dialogId: string; data: string } }>(
+    '/bots/callback',
+    async (request) => {
+      const { messageId, dialogId, data } = request.body;
+      if (!messageId || !dialogId || !data) throw { statusCode: 400, message: 'messageId, dialogId, data required' };
+      return telegram.getBotCallbackAnswer(dialogId, messageId, data);
+    }
+  );
+
+  // --- Contacts ---
+  app.get<{ Querystring: { limit?: string } }>(
+    '/contacts',
+    async (request) => {
+      const limit = request.query.limit ? parseInt(request.query.limit, 10) : undefined;
+      return telegram.getContacts(limit);
+    }
+  );
+
+  app.get<{ Querystring: { q: string; limit?: string } }>(
+    '/contacts/search',
+    async (request) => {
+      const { q, limit } = request.query;
+      if (!q) throw { statusCode: 400, message: 'q required' };
+      return telegram.searchContacts(q, limit ? parseInt(limit, 10) : undefined);
+    }
+  );
+
+  // --- Saved Messages ---
+  app.get<{ Querystring: { limit?: string; offsetId?: string } }>(
+    '/saved',
+    async (request) => {
+      const limit = request.query.limit ? parseInt(request.query.limit, 10) : 20;
+      const offsetId = request.query.offsetId ? parseInt(request.query.offsetId, 10) : undefined;
+      return telegram.getSavedMessages(Math.min(limit, 100), offsetId);
+    }
+  );
+
   // --- Forum Topics CRUD ---
   app.get<{ Params: { dialogId: string }; Querystring: { limit?: string; offsetDate?: string; offsetId?: string } }>(
     '/dialogs/:dialogId/topics',
