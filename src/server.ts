@@ -512,6 +512,133 @@ export async function createServer(telegram: TelegramService) {
     }
   );
 
+  // --- Global Search ---
+  app.get<{ Querystring: { q: string; limit?: string; offsetId?: string; offsetPeer?: string } }>(
+    '/search',
+    async (request) => {
+      const { q, limit, offsetId, offsetPeer } = request.query;
+      if (!q) throw { statusCode: 400, message: 'q required' };
+      return telegram.searchGlobal(
+        q,
+        parseInt(limit || '20', 10),
+        offsetId ? parseInt(offsetId, 10) : undefined,
+        offsetPeer,
+      );
+    }
+  );
+
+  // --- Search Dialogs ---
+  app.get<{ Querystring: { q: string; limit?: string } }>(
+    '/search/dialogs',
+    async (request) => {
+      const { q, limit } = request.query;
+      if (!q) throw { statusCode: 400, message: 'q required' };
+      return telegram.searchDialogs(q, parseInt(limit || '20', 10));
+    }
+  );
+
+  // --- Logout ---
+  app.post('/logout', async () => {
+    await telegram.logout();
+    return { ok: true };
+  });
+
+  // --- Mark All as Read ---
+  app.post<{ Params: { dialogId: string } }>('/dialogs/:dialogId/readAll', async (request) => {
+    await telegram.markAllAsRead(request.params.dialogId);
+    return { ok: true };
+  });
+
+  // --- Get Single Message ---
+  app.get<{ Params: { messageId: string }; Querystring: { dialogId: string } }>(
+    '/messages/:messageId',
+    async (request) => {
+      const { dialogId } = request.query;
+      if (!dialogId) throw { statusCode: 400, message: 'dialogId query param required' };
+      const msg = await telegram.getMessageById(dialogId, parseInt(request.params.messageId, 10));
+      if (!msg) throw { statusCode: 404, message: 'Message not found' };
+      return msg;
+    }
+  );
+
+  // --- Pinned Messages ---
+  app.get<{ Params: { dialogId: string } }>('/dialogs/:dialogId/pinned', async (request) => {
+    return telegram.getPinnedMessages(request.params.dialogId);
+  });
+
+  // --- Leave Chat ---
+  app.post<{ Params: { dialogId: string } }>('/dialogs/:dialogId/leave', async (request) => {
+    await telegram.leaveChat(request.params.dialogId);
+    return { ok: true };
+  });
+
+  // --- Delete Chat History ---
+  app.delete<{ Params: { dialogId: string } }>('/dialogs/:dialogId/history', async (request) => {
+    await telegram.deleteChatHistory(request.params.dialogId);
+    return { ok: true };
+  });
+
+  // --- Forum Topics CRUD ---
+  app.get<{ Params: { dialogId: string }; Querystring: { limit?: string; offsetDate?: string; offsetId?: string } }>(
+    '/dialogs/:dialogId/topics',
+    async (request) => {
+      const { dialogId } = request.params;
+      const { limit, offsetDate, offsetId } = request.query;
+      return telegram.listForumTopics(
+        dialogId,
+        parseInt(limit || '100', 10),
+        offsetDate ? parseInt(offsetDate, 10) : undefined,
+        offsetId ? parseInt(offsetId, 10) : undefined,
+      );
+    }
+  );
+
+  app.post<{ Params: { dialogId: string }; Body: { title: string; iconColor?: number; iconEmojiId?: string; sendAs?: string } }>(
+    '/dialogs/:dialogId/topics',
+    async (request) => {
+      const { dialogId } = request.params;
+      const { title, iconColor, iconEmojiId, sendAs } = request.body;
+      if (!title) throw { statusCode: 400, message: 'title required' };
+      return telegram.createForumTopic(dialogId, title, iconColor, iconEmojiId, sendAs);
+    }
+  );
+
+  app.patch<{ Params: { dialogId: string; topicId: string }; Body: { title?: string; iconEmojiId?: string; closed?: boolean; hidden?: boolean } }>(
+    '/dialogs/:dialogId/topics/:topicId',
+    async (request) => {
+      const { dialogId, topicId } = request.params;
+      await telegram.editForumTopic(dialogId, parseInt(topicId, 10), request.body);
+      return { ok: true };
+    }
+  );
+
+  app.delete<{ Params: { dialogId: string; topicId: string } }>(
+    '/dialogs/:dialogId/topics/:topicId',
+    async (request) => {
+      const { dialogId, topicId } = request.params;
+      await telegram.deleteForumTopic(dialogId, parseInt(topicId, 10));
+      return { ok: true };
+    }
+  );
+
+  app.post<{ Params: { dialogId: string; topicId: string } }>(
+    '/dialogs/:dialogId/topics/:topicId/pin',
+    async (request) => {
+      const { dialogId, topicId } = request.params;
+      await telegram.pinForumTopic(dialogId, parseInt(topicId, 10), true);
+      return { ok: true };
+    }
+  );
+
+  app.post<{ Params: { dialogId: string; topicId: string } }>(
+    '/dialogs/:dialogId/topics/:topicId/unpin',
+    async (request) => {
+      const { dialogId, topicId } = request.params;
+      await telegram.pinForumTopic(dialogId, parseInt(topicId, 10), false);
+      return { ok: true };
+    }
+  );
+
   // --- WebSocket Events ---
   app.register(async function (fastify) {
     fastify.get('/events', { websocket: true }, (socket) => {
